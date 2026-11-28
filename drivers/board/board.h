@@ -42,6 +42,7 @@ enum {
 	                                         * and keyboard (board/virtio_net.c, board/virtio_input.c) */
 	HAKIOS_HAS_GPU_A660     = 1u << 14,     /* an Adreno of the A660 family behind a GMU; what differs from one to
 	                                         * the next is the board's gpu { } (board/adreno.c, gpu=1) */
+	HAKIOS_HAS_GPU_GEN8     = 1u << 23,     /* an Adreno Gen8 GPU (SM8850 / Adreno 840v2, board/adreno_gen8.c, gpu=1) */
 	/*
 	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
 	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
@@ -65,6 +66,8 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_TOUCH_SYNAPTICS_TCM = 1u << 22, /* a Synaptics TouchComm controller over GENI SPI GPI DMA, wired as
+	                                            * touch-tcm { } says (board/synaptics_tcm.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -215,8 +218,10 @@ struct hakios_board {
 	/* the keys on the PMICs (board: buttons { }); a peripheral is slave << 8 | the high byte of its registers */
 	struct {
 		uint16_t pon;                   /* the power-on block: power, and volume down on its RESIN_N */
-		uint16_t volume_up;             /* the GPIO volume up pulls low */
-		const char *pon_name, *volume_up_name;  /* for the log: "GPIO6 of the PM8350" */
+		uint16_t volume_up;             /* the PMIC GPIO volume up pulls low; 0 when volume_up_is_tlmm is set */
+		uint16_t volume_up_gpio;        /* SoC TLMM GPIO volume up pulls low (active low), when volume_up_is_tlmm is set */
+		uint8_t volume_up_is_tlmm;      /* 1: volume up is on SoC TLMM (volume_up_gpio), not a PMIC GPIO */
+		const char *pon_name, *volume_up_name;  /* for the log: "GPIO6 of the PM8350" or "TLMM GPIO 101" */
 	} buttons;
 
 	/* the PMIC's real-time clock (board: rtc { }); a peripheral as in buttons { }. 0: the board names none, nothing is read */
@@ -282,6 +287,27 @@ struct hakios_board {
 		uint16_t analog_mv;             /* what the analog supply is asked for, in millivolts; 0 without one */
 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports */
 	} touch_i2c;
+
+	/*
+	 * A Synaptics TouchComm controller on a GENI SPI engine in GPI-DMA mode (board: touch-tcm { }): for the
+	 * feature "touch-synaptics-tcm" (board/synaptics_tcm.c).
+	 */
+	struct {
+		uint32_t serial_engine;         /* the SPI serial engine's registers */
+		uint32_t gpi, gpi_ee_offset;    /* the QUP wrapper's GPI DMA block and qcom,gpi-ee-offset */
+		uint8_t gpii;                   /* which HLOS GPII channel pair to open */
+		uint16_t gpi_stream, qup_stream, ufs_stream; /* apps SMMU stream IDs (GPI, QUP wrapper, UFS template) */
+		uint32_t m_ahb_clock, s_ahb_clock, core_clock, core2x_clock, se_clock, se_rcg; /* offsets in GCC */
+		uint32_t vote_register;         /* GCC APCS clock branch vote register offset */
+		uint8_t vote[5];                /* bits in vote_register for wrapper clocks + SE */
+		uint8_t bus_pin[4];             /* MISO, MOSI, CLK, CS */
+		uint8_t bus_function;           /* TLMM alternate function for SPI */
+		uint8_t interrupt, reset;       /* active low */
+		int16_t analog_enable;          /* active-high GPIO switching AVDD, -1: none */
+		const char *io_supply;          /* RPMh command-database name for 1.8 V IOVDD; NULL: none */
+		uint32_t max_x, max_y;          /* panel coordinates (e.g. 1220 x 2656) */
+		uint16_t rows, cols;            /* capacitive sensor grid for THP fallback (e.g. 16 x 35) */
+	} touch_tcm;
 
 	/* Bluetooth H4 wiring (board: bluetooth { }); GCC offsets are explicit, including the RCG. */
 	struct {

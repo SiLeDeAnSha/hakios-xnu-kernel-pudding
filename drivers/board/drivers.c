@@ -26,6 +26,7 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_gen8_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
@@ -50,6 +51,12 @@ touch_controller_init(void)
 			hakios_ft5x06_init();
 		} else {
 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_SYNAPTICS_TCM)) {
+		if (CONFIG_TOUCH_SYNAPTICS_TCM) {
+			hakios_synaptics_tcm_init();
+		} else {
+			hakios_say("touch: this board's Synaptics TouchComm touch screen has no driver in this kernel (CONFIG_TOUCH_SYNAPTICS_TCM)\n");
 		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
 		if (CONFIG_TOUCH_GOODIX) {
@@ -105,6 +112,9 @@ hakios_drivers_init(void)
 	hakios_net_init();             /* en0, if something carries its frames */
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
+	}
+	if (CONFIG_ADRENO_GEN8) {
+		hakios_gen8_init();    /* boot-arg gpu=1 / adreno=N: Adreno Gen8 GPU */
 	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */

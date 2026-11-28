@@ -1031,11 +1031,14 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				uint32_t first = fColumn[cx0], last = fColumn[cx1 - 1] + 1 < (uint32_t) sw ? fColumn[cx1 - 1] + 1 : fColumn[cx1 - 1];
 
 				uint32_t * __restrict mixed = blendRow;
+				uint32_t inv = 256 - weight;
 
 				for (uint32_t c = first; c <= last; c++) {
 					uint32_t a = upper[c], b = lower[c];
+					uint32_t rb = ((a & 0xff00ff) * inv + (b & 0xff00ff) * weight) >> 8 & 0xff00ff;
+					uint32_t ga = ((a >> 8 & 0xff00ff) * inv + (b >> 8 & 0xff00ff) * weight) & 0xff00ff00;
 
-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
+					mixed[c] = rb | ga;
 				}
 				from = blendRow;
 			}
@@ -1060,20 +1063,55 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
 			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0);
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
-				uint32_t c = column[i], w = weights[i], a = from[c];
-				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+			if (job->over) {
+				for (uint32_t i = 0; i < n; i++) {
+					uint32_t c = column[i], w = weights[i];
+					uint32_t value = blend(from[c], from[c + (w != 0)], w);
 
-				out[i] = job->over ? over(value, out[i]) : value;
+					out[i] = over(value, out[i]);
+				}
+			} else {
+				uint32_t i = 0;
+				if (((uintptr_t) out & 7u) != 0 && i < n) {
+					uint32_t c = column[0], w = weights[0];
+					out[0] = blend(from[c], from[c + (w != 0)], w);
+					i = 1;
+				}
+				for (; i + 1 < n; i += 2) {
+					uint32_t c0 = column[i], w0 = weights[i];
+					uint32_t c1 = column[i + 1], w1 = weights[i + 1];
+					uint32_t p0 = blend(from[c0], from[c0 + (w0 != 0)], w0);
+					uint32_t p1 = blend(from[c1], from[c1 + (w1 != 0)], w1);
+
+					*(uint64_t *) (out + i) = (uint64_t) p0 | ((uint64_t) p1 << 32);
+				}
+				if (i < n) {
+					uint32_t c = column[i], w = weights[i];
+					out[i] = blend(from[c], from[c + (w != 0)], w);
+				}
 			}
 		} else if (job->over) {
 			for (int32_t x = cx0; x < cx1; x++) {
 				to[x] = over(from[fColumn[x]], to[x]);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			const uint32_t * __restrict column = fColumn + cx0;
+			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0), i = 0;
+
+			if (((uintptr_t) out & 7u) != 0 && i < n) {
+				out[0] = from[column[0]];
+				i = 1;
+			}
+			for (; i + 1 < n; i += 2) {
+				uint64_t pair = (uint64_t) from[column[i]] | ((uint64_t) from[column[i + 1]] << 32);
+
+				*(uint64_t *) (out + i) = pair;
+			}
+			if (i < n) {
+				out[i] = from[column[i]];
 			}
 		}
 	}

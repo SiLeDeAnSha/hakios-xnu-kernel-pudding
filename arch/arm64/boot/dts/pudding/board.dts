@@ -1,0 +1,86 @@
+/dts-v1/;
+
+// Xiaomi 17 (pudding). Started by tools/boards.py new from phone.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "pudding";                       // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi 17 (pudding)";
+	soc = "sm8850";
+
+	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan";
+
+	// Physical buttons: PMK8850 PON Gen3 HLOS (power + volume down) and SoC TLMM GPIO 101 (volume up, active low).
+	buttons {
+		pon = <0x013>;
+		volume-up-gpio = <101>;
+		pon-name = "PMK8850 PON";
+		volume-up-name = "TLMM GPIO 101";
+	};
+
+	// Synaptics S3910P TouchComm over QUPv3 wrapper 4 SE0 SPI (GPI DMA), verified from Xiaomi 17 phone.dts.
+	touch-tcm {
+		serial-engine = <0x01a80000>;
+		gpi = <0x01a00000>;
+		gpi-ee-offset = <0x10000>;
+		gpii = <1>;
+		streams = <0x536 0x523>;
+		ufs-stream = <0x60>;
+		clocks = <0x23548 0x2354c 0x23550 0x23564 0xa9004 0xa9014>;
+		vote-register = <0x52018>;
+		votes = <22 23 24 25 26>;
+		bus-pins = <48 49 50 51>;
+		bus-function = <1>;
+		interrupt = <158>;
+		reset = <66>;
+		analog-enable = <117>;
+		io-supply = "L4I_E0";
+		coordinates = <1220 2656>;
+		image = <16 35>;
+	};
+
+	// The panel: qcom,mdss_dsi_p3_42_02_0a_mp_dsc_vhm ("xiaomi p3 42 02 0a vhm mode dsc dsi panel")
+	// Keep "soft" until SM8850 gcc/dispcc clock offsets are filled in soc.dtsi; DCS values saved below.
+	backlight {
+		type = "soft";
+		// type = "dcs";
+		// panel-mode = "video";
+		// min = <7>;
+		// max = <0x3fff>;
+		// restore = <916>;
+		// bytes = <2>;
+		// byte-order = "msb-first";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8850's RTC";
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <161>;
+	};
+
+	// Mu-Silicium UEFI (KaanapaliPkg / puddingPkg), verified from Xiaomi 17 xbl_config_b + boot_b.img.
+	uefi {
+		fd-base = <0xC6900000>;
+		fd-size = <0x300000>;
+		header-version = <4>;
+	};
+
+	// Framebuffer verified live on Xiaomi 17 (1220x2656 video mode at splash_region 0xFC800000).
+	loader {
+		fb-base = <0xFC800000>;
+	};
+
+	boot {
+		fastboot-product = "pudding";
+		cpus = <8>;
+		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "scmi_perf=2", "ddr=2", "gpu=1",
+		    "metal=1", "metal_profile=1", "metal_procs=backboardd", "vm_compression_limit=65536",
+		    "wifi=0", "cpufreq=0", "adsp=0", "sound=0", "cam=0", "haptic=0", "sensors=0",
+		    "backlight=0", "battery=0", "buttons=1", "touchscreen=1";
+	};
+};

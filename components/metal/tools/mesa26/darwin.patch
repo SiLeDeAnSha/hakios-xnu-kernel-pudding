@@ -358,7 +358,7 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/driver
        emit.prog = get_program_state<PIPELINE>(ctx, info);
     } else {
        emit.prog = fd6_ctx->prog;
-@@ -487,6 +490,21 @@
+@@ -487,6 +490,31 @@
         DRAW == DRAW_INDIRECT_OP_INDIRECT_COUNT_INDEXED ||
         DRAW == DRAW_INDIRECT_OP_INDIRECT_COUNT)
        ctx->batch->barrier |= FD6_WAIT_FOR_ME;
@@ -373,12 +373,38 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/driver
 +    * triangle of each such quad was wrong, the second right.  A CCU colour
 +    * flush before the draw mends it, and so does a UCHE invalidate alone;
 +    * the first such draw gets both, as a framebuffer barrier would give.
++    * On A7XX/A8XX (e.g. 3-slice/6-CCU Adreno 840v2), CCU_CLEAN_COLOR and
++    * CACHE_INVALIDATE7 are asynchronous events without timestamps, so we
++    * also emit full WFI/WFM + cache/blit flushes on every fb_read draw.
 +    */
-+   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
-+      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
++   if (unlikely(emit.fs->fb_read)) {
++      if (CHIP >= A7XX) {
++         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_FLUSH_CACHE |
++                                FD6_INVALIDATE_CACHE | FD6_BLIT_CLEAN_CACHE |
++                                FD6_WAIT_FOR_IDLE | FD6_WAIT_FOR_ME;
++      } else if (!ctx->batch->prev_draw_read_fb) {
++         ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
++      }
++   }
 +   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
  
     fd6_barrier_flush<CHIP>(cs, ctx->batch);
+ 
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc b/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
+@@ -29,6 +29,12 @@
+    if (flushes & FD6_INVALIDATE_CCU_DEPTH)
+       fd6_event_write<CHIP>(ctx, cs, FD_CCU_INVALIDATE_DEPTH);
+ 
++   if ((CHIP >= A8XX) &&
++       (flushes & (FD6_FLUSH_CCU_COLOR | FD6_FLUSH_CCU_DEPTH)) &&
++       (flushes & FD6_INVALIDATE_CACHE) &&
++       (flushes & FD6_WAIT_FOR_IDLE))
++      fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
++
+    if (flushes & FD6_FLUSH_CACHE)
+       fd6_event_write<CHIP>(ctx, cs, FD_CACHE_CLEAN);
  
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
@@ -679,33 +705,67 @@ diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/driver
  #include "util/format/u_format.h"
  #include "util/u_helpers.h"
  #include "util/u_memory.h"
-@@ -532,7 +535,26 @@
+@@ -530,9 +533,43 @@
+    if (emit->fs->fs.uses_fbfetch_output) {
+       if (gmem) {
+          prim_mode = (ctx->blend->blend_coherent || emit->fs->fs.fbfetch_coherent)
+-            ? FLUSH_PER_OVERLAP : NO_FLUSH;
++            ? (CHIP >= A8XX ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP)
++            : NO_FLUSH;
+       } else {
+          prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE;
        }
++   } else if (CHIP >= A8XX && ctx->blend && fd6_blend_stateobj(ctx->blend)->reads_dest) {
++      struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
++      for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++         if (pfb->cbufs[i].texture && util_format_is_float(pfb->cbufs[i].format)) {
++            prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE;
++            break;
++         }
++      }
     } else {
        prim_mode = NO_FLUSH;
 +   }
 +
 +#ifdef __APPLE__
-+   /* hakios (Adreno 830): boot-arg fbfetch_prim=N puts GRAS_SC_CNTL.SINGLE_PRIM_MODE at N
-+    * (0 NO_FLUSH, 1 FLUSH_PER_OVERLAP_AND_OVERWRITE, 3 FLUSH_PER_OVERLAP) for the draws that read
-+    * the framebuffer: RenderBox's path fans -- overlapping triangles, each reading the last one's
-+    * coverage -- stop the GPU in such a draw and only there (runs glass25-31). */
++   /* hakios (Adreno 830/840): boot-arg fbfetch_prim=N puts GRAS_SC_CNTL.SINGLE_PRIM_MODE at N
++    * (0 NO_FLUSH, 1 FLUSH_PER_OVERLAP_AND_OVERWRITE, 3 FLUSH_PER_OVERLAP) for draws that read
++    * the framebuffer; blend_prim=N overrides float-RT blend passes (CoreAnimation path_rect/path_cubic). */
 +   static int hakios_prim = -2;
++   static int hakios_blend_prim = -2;
 +   if (hakios_prim == -2) {
 +      char args[1024] = "";
 +      size_t size = sizeof(args) - 1;
 +      const char *at;
 +      hakios_prim = -1;
-+      if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-+          (at = strstr(args, "fbfetch_prim=")) != NULL)
-+         hakios_prim = atoi(at + strlen("fbfetch_prim="));
++      hakios_blend_prim = -1;
++      if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++         if ((at = strstr(args, "fbfetch_prim=")) != NULL)
++            hakios_prim = atoi(at + strlen("fbfetch_prim="));
++         if ((at = strstr(args, "blend_prim=")) != NULL)
++            hakios_blend_prim = atoi(at + strlen("blend_prim="));
++      }
     }
 +   if (hakios_prim >= 0 && emit->fs->fs.uses_fbfetch_output)
 +      prim_mode = hakios_prim;
++   else if (hakios_blend_prim >= 0 && ctx->blend && fd6_blend_stateobj(ctx->blend)->reads_dest)
++      prim_mode = hakios_blend_prim;
 +#endif
  
     return fd_crb(ctx->batch->submit, 1)
        .add(GRAS_SC_CNTL(CHIP,
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.cc b/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_context.cc
+@@ -174,7 +174,7 @@
+    fd_context_add_map(ctx, FD_DIRTY_PROG | FD_DIRTY_CONST,
+                       BIT(FD6_GROUP_CONST));
+    fd_context_add_map(ctx, FD_DIRTY_STREAMOUT, BIT(FD6_GROUP_SO));
+-   fd_context_add_map(ctx, FD_DIRTY_BLEND_COHERENT,
++   fd_context_add_map(ctx, FD_DIRTY_BLEND | FD_DIRTY_BLEND_COHERENT,
+       BIT(FD6_GROUP_PRIM_MODE_SYSMEM) | BIT(FD6_GROUP_PRIM_MODE_GMEM));
+ 
+    fd_context_add_shader_map(ctx, MESA_SHADER_VERTEX, FD_DIRTY_SHADER_TEX,
 diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softpipe/sp_image.c
 --- a/src/gallium/drivers/softpipe/sp_image.c
 +++ b/src/gallium/drivers/softpipe/sp_image.c

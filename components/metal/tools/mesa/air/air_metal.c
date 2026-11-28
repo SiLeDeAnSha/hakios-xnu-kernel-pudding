@@ -1284,6 +1284,42 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
    if (strncmp(screen->get_name(screen), "llvmpipe", 8) != 0)
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   /*
+    * nir_shader_gather_info does not run on the freedreno path, so ir3 never sees
+    * needs_coarse_quad_helper_invocations / needs_full_quad_helper_invocations. Without them
+    * ir3 leaves SP_PS_CNTL_0.pixlodenable (and A8XX RB_PS_CNTL.pixlodenable) cleared and skips
+    * mark_helpers()/helper_sched(): any derivative (fwidth/dfdx/dfdy in CoreAnimation's
+    * supercircle_id0_image) or implicit-LOD texture sample straddling a triangle edge reads
+    * unshaded helper lanes, leaving ~25 px seam cracks and 45-deg corner rays at d >= 0.8.
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr))) {
+                  nir->info.fs.needs_coarse_quad_helper_invocations = true;
+               } else if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP)) {
+                     nir->info.fs.needs_coarse_quad_helper_invocations = true;
+                     if (intr->intrinsic != nir_intrinsic_ddx &&
+                         intr->intrinsic != nir_intrinsic_ddy &&
+                         intr->intrinsic != nir_intrinsic_ddx_coarse &&
+                         intr->intrinsic != nir_intrinsic_ddy_coarse)
+                        nir->info.fs.needs_full_quad_helper_invocations = true;
+                  } else if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) {
+                     nir->info.uses_wide_subgroup_intrinsics = true;
+                     if (nir->info.fs.require_full_quads) {
+                        nir->info.fs.needs_coarse_quad_helper_invocations = true;
+                        nir->info.fs.needs_full_quad_helper_invocations = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
    if (screen->finalize_nir && strncmp(screen->get_name(screen), "llvmpipe", 8) == 0) {
       NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
       /* llvmpipe compiles the bound samplers' states into the shader variant, for the

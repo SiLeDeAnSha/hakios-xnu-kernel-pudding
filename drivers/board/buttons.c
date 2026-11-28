@@ -110,6 +110,11 @@ struct peripheral {
 /* The board's buttons { }; on both phones so far 0x013 (registers 0x1300 of slave 0) and 0x18d (0x8d00 of slave 1). */
 static struct peripheral pon = { .name = "the power-on block" };
 static struct peripheral pin = { .name = "volume up's GPIO" };
+static bool vol_up_is_tlmm;
+static uint16_t vol_up_gpio;
+static vm_offset_t vol_up_tlmm;
+#define TLMM_GPIO_CFG(n)        (vol_up_tlmm + 0x1000UL * (n))
+#define TLMM_GPIO_IO(n)         (vol_up_tlmm + 0x1000UL * (n) + 4)
 #define REGISTERS(p)            (((p)->id & 0xffu) << 8)        /* where its registers begin, on its slave */
 
 /* How the reads have gone: said once a minute. */
@@ -317,16 +322,20 @@ buttons_poll(void)
 		}
 	}
 	if (volume_up.usable) {
-		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
-		if (problem == NULL) {
-			pin.unread = 0;
-			button_look(&volume_up, !(status & GPIO_LEVEL));
+		if (vol_up_is_tlmm) {
+			button_look(&volume_up, !(rd(TLMM_GPIO_IO(vol_up_gpio)) & 1));
 		} else {
-			pin.unread += pin.unread < LET_GO_LOOKS;
-			button_unread(&pin, &volume_up);
-			if (said < 8) {
-				said++;
-				printf("buttons: reading %s: %s\n", pin.name, problem);
+			problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+			if (problem == NULL) {
+				pin.unread = 0;
+				button_look(&volume_up, !(status & GPIO_LEVEL));
+			} else {
+				pin.unread += pin.unread < LET_GO_LOOKS;
+				button_unread(&pin, &volume_up);
+				if (said < 8) {
+					said++;
+					printf("buttons: reading %s: %s\n", pin.name, problem);
+				}
 			}
 		}
 	}
@@ -447,6 +456,34 @@ pin_input(void)
 	volume_up.last = !(status & GPIO_LEVEL);
 }
 
+/* Step 4 for a SoC TLMM volume-up pin: read-only check that it is a plain GPIO input, active low. */
+static void
+tlmm_pin_input(void)
+{
+	uint32_t cfg, io;
+	unsigned func, pull;
+	bool output;
+
+	if (vol_up_tlmm == 0) {
+		printf("buttons: TLMM is not mapped: volume up is left alone\n");
+		return;
+	}
+	cfg = rd(TLMM_GPIO_CFG(vol_up_gpio));
+	io = rd(TLMM_GPIO_IO(vol_up_gpio));
+	func = (cfg >> 2) & 0xf;
+	pull = cfg & 3;
+	output = (cfg & (1u << 9)) != 0;
+	printf("buttons: %s (TLMM gpio%u): cfg %#x (func %u, pull %u, %s), io %#x (level %s)\n",
+	    pin.name, vol_up_gpio, cfg, func, pull, output ? "output" : "input", io,
+	    (io & 1) ? "high (released)" : "LOW (held)");
+	if (func != 0 || output) {
+		printf("buttons: TLMM gpio%u is not a plain GPIO input: volume up is left alone\n", vol_up_gpio);
+		return;
+	}
+	volume_up.usable = true;
+	volume_up.last = !(io & 1);
+}
+
 static void
 say_summary(void)
 {
@@ -476,16 +513,21 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+	printf("buttons: step 2: look through the arbiter's table for the channels of the %s\n",
+	    vol_up_is_tlmm ? "power-on block" : "two peripherals");
 	find_channel(&pon);
-	find_channel(&pin);
+	if (!vol_up_is_tlmm) {
+		find_channel(&pin);
+	} else {
+		vol_up_tlmm = ml_io_map(board->pins.tlmm, 0x100000UL);
+	}
 	if (steps < 3) {
 		goto out;
 	}
 
 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
 	pon_known = pon_identify();
-	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3, NULL);
+	pin_known = vol_up_is_tlmm ? (vol_up_tlmm != 0) : identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3, NULL);
 	if (steps < 4) {
 		goto out;
 	}
@@ -495,7 +537,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		pon_inputs();
 	}
 	if (pin_known) {
-		pin_input();
+		if (vol_up_is_tlmm) {
+			tlmm_pin_input();
+		} else {
+			pin_input();
+		}
 	}
 	if (!power.usable && !volume_up.usable) {
 		printf("buttons: nothing that can be read: no buttons\n");
@@ -569,12 +615,16 @@ hakios_buttons_init(void)
 		printf("buttons: disabled: this board's board.dts lists no \"buttons-pmic\"\n");
 		return;
 	}
-	if (board->spmi.core == 0 || board->buttons.pon == 0 || board->buttons.volume_up == 0) {
+	if (board->spmi.core == 0 || board->buttons.pon == 0 ||
+	    (!board->buttons.volume_up_is_tlmm && board->buttons.volume_up == 0) ||
+	    (board->buttons.volume_up_is_tlmm && board->pins.tlmm == 0)) {
 		printf("buttons: disabled: no spmi { } in the SoC file or no buttons { } in the board file\n");
 		return;
 	}
 	/* buttons_thread still checks the arbiter's version and that each peripheral is of the kind taken for. */
 	pon.id = board->buttons.pon;
+	vol_up_is_tlmm = board->buttons.volume_up_is_tlmm != 0;
+	vol_up_gpio = board->buttons.volume_up_gpio;
 	pin.id = board->buttons.volume_up;
 	if (board->buttons.pon_name != NULL) {
 		pon.name = board->buttons.pon_name;

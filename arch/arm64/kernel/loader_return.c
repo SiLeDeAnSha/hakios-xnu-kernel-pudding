@@ -16,7 +16,9 @@
 #include <kern/cpu_number.h>
 #include <kern/debug.h>
 #include <kern/startup.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <kern/sched_prim.h>
 #include <kern/processor.h>
 #include <kern/clock.h>
 #include <arm/cpu_internal.h>
@@ -60,6 +62,7 @@ extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
+extern void hakios_synaptics_tcm_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_thermal_quiesce(void);
@@ -594,6 +597,7 @@ loader_return(void)
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
+	hakios_synaptics_tcm_quiesce(); /* ... and Synaptics TouchComm on GPI-DMA SPI */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
@@ -809,12 +813,13 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
  * it from a timer so that a healthy kernel can run for as long as it likes.
  */
 #define VIRT_WDT_PET            0x86000007u
-#define HV_WDT_PET_SECONDS      10
+#define HV_WDT_PET_SECONDS      5
 
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
+static int hv_wdt_chan;
 
-#define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
+#define MEMORY_REPORT_BEATS     12              /* a line about memory every 60 s */
 
 extern unsigned int memorystatus_available_pages;
 /* xnu-12377 keeps the jetsam thresholds behind these; the old memorystatus_available_pages_critical
@@ -908,9 +913,9 @@ memory_short(void)
 
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
 static void
-hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+hv_wdt_pet_once(void)
 {
-	uint64_t deadline;
+	static bool smc_err_logged;
 
 	if (hv_wdt_enabled) {
 		register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
@@ -920,6 +925,11 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
 		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+		if (x0 != 0 && !smc_err_logged) {
+			smc_err_logged = true;
+			printf("hv_wdt_pet: VIRT_WDT_PET SMC returned %#llx on cpu %d\n",
+			    (unsigned long long)x0, cpu_number());
+		}
 	}
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
@@ -932,16 +942,51 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		hk_ib_report("first heartbeat");
 	}
 #endif
+}
 
+static void
+hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	hv_wdt_pet_once();
 	clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(hv_wdt_call, deadline);
+}
+
+/*
+ * Pin the watchdog petter to master_processor (CPU 0): Qualcomm's Haven/Gunyah
+ * hypervisor watchdog on SM8850 only honours VIRT_WDT_PET from the boot core,
+ * so an unpinned thread_call that lands on secondary cores for 60 s causes a
+ * spurious watchdog reset.
+ */
+static void
+hv_wdt_thread(__unused void *param, __unused wait_result_t wr)
+{
+	thread_bind(master_processor);
+	thread_block(THREAD_CONTINUE_NULL);
+	for (;;) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
+		(void)assert_wait_deadline(&hv_wdt_chan, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+		hv_wdt_pet_once();
+	}
 }
 
 __startup_func
 static void
 hv_wdt_pet_init(void)
 {
+	thread_t th = THREAD_NULL;
+
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
+	hv_wdt_pet_once();
+	if (kernel_thread_start_priority(hv_wdt_thread, NULL, BASEPRI_KERNEL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+		return;
+	}
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);
 }

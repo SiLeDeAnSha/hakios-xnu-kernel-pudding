@@ -14,7 +14,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `cpufreq-epss` | `cpufreq { }` | nothing | `cpufreq=1` |
 | `ddr-rpmh` | `rpmh { }` | nothing | `ddr=1 looks; ddr=2 with cpufreq=1 votes` |
 | `battery-uefi` | nothing | nothing | `battery=1` |
-| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon`, `volume-up` | `buttons=1` |
+| `buttons-pmic` | `spmi { }` | `buttons { }`: `pon` | `buttons=1` |
 | `adsp` | `rpmh { }`; `ipc { }` | `adsp { }`: `firmware`, `memory`, `memory-size` | `adsp=1` |
 | `touch-goodix` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-enable`, `vendor-pins`, `coordinates` | `touchscreen=1` |
 | `touch-ft3658u` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `io-supply`, `analog-supply` | `touchscreen=1` |
@@ -33,6 +33,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `imu-lsm6dso` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+| `touch-synaptics-tcm` | `pins { }`; `clocks { }`; `smmu { }`; `rpmh { }` | `touch-tcm { }`: `serial-engine`, `gpi`, `gpi-ee-offset`, `gpii`, `streams`, `ufs-stream`, `clocks`, `vote-register`, `votes`, `bus-pins`, `bus-function`, `interrupt`, `reset`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+| `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | nothing | `gpu=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

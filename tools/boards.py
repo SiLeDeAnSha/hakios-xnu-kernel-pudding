@@ -87,6 +87,7 @@ SOC_SCHEMA = {
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
                  'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
+                 'cpu_mpidrs': ([int], False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -145,6 +146,13 @@ BOARD_SCHEMA = {
                   'address': (int, True), 'contacts': (int, True), 'coordinates': ([int], True),
                   'io_supply': (str, False), 'analog_supply': (str, False), 'analog_millivolts': (int, False),
                   'analog_enable': (int, False)},
+    # Synaptics TouchComm over GENI SPI GPI DMA (board/synaptics_tcm.c)
+    'touch_tcm': {'serial_engine': (int, True), 'gpi': (int, True), 'gpi_ee_offset': (int, True),
+                  'gpii': (int, True), 'streams': ([int], True), 'ufs_stream': (int, True),
+                  'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
+                  'bus_pins': ([int], True), 'bus_function': (int, True),
+                  'interrupt': (int, True), 'reset': (int, True), 'analog_enable': (int, False),
+                  'io_supply': (str, False), 'coordinates': ([int], True), 'image': ([int], False)},
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
@@ -152,7 +160,8 @@ BOARD_SCHEMA = {
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
-    'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
+    'buttons': {'pon': (int, True), 'volume_up': (int, False), 'volume_up_gpio': (int, False),
+                'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
@@ -184,10 +193,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
+                 'gpu-gen8': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
+                 'touch-synaptics-tcm': ('pins', 'clocks', 'smmu', 'rpmh'),
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
@@ -206,10 +217,12 @@ FEATURE_BOOTARGS = {
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
+    'gpu-gen8': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
+    'touch-synaptics-tcm': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
@@ -225,12 +238,13 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
-                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+                          'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_tcm',
+                          'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
-TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
+TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-synaptics-tcm')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
@@ -324,6 +338,9 @@ def feature_needs(feature, board, soc):
     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
             'rpmh' not in soc:
         needs.append(f'[rpmh] in {soc_file} (its [touch_i2c] names a supply, which is asked of RPMh)')
+    keys = board.get('buttons')
+    if feature == 'buttons-pmic' and isinstance(keys, dict) and 'volume_up_gpio' in keys and 'pins' not in soc:
+        needs.append(f'[pins] in {soc_file} (its [buttons] uses volume_up_gpio)')
     spmi, display = soc.get('spmi'), soc.get('display')
     if feature in WRITES_TO_PMIC and isinstance(spmi, dict) and 'channels' not in spmi:
         needs.append(f'channels in [spmi] of {soc_file}')
@@ -775,13 +792,20 @@ def load(problems=None):
                                  "peripheral's registers (0x2ee: slave 2, registers 0xee00)")
         keys = data.get('buttons')
         if keys is not None:
-            for key in ('pon', 'volume_up'):
-                # slave << 8 | peripheral: sixteen slaves on the bus, and no peripheral 0 for a key
-                if not 0 < keys[key] <= 0xfff or keys[key] & 0xff == 0:
-                    problems.add(f'{rel} [buttons]', f'{key} = {keys[key]:#x}: SPMI slave << 8 | the high byte of the '
-                                                     "peripheral's registers (0x18d: slave 1, registers 0x8d00)")
-            if keys['pon'] == keys['volume_up']:
-                problems.add(f'{rel} [buttons]', 'pon and volume_up are two peripherals')
+            if not 0 < keys['pon'] <= 0xfff or keys['pon'] & 0xff == 0:
+                problems.add(f'{rel} [buttons]', f'pon = {keys["pon"]:#x}: SPMI slave << 8 | the high byte of the '
+                                                 "peripheral's registers (0x18d: slave 1, registers 0x8d00)")
+            has_pmic_up, has_gpio_up = 'volume_up' in keys, 'volume_up_gpio' in keys
+            if has_pmic_up == has_gpio_up:
+                problems.add(f'{rel} [buttons]', '"volume_up" is missing (give either volume_up or volume_up_gpio)')
+            elif has_pmic_up:
+                if not 0 < keys['volume_up'] <= 0xfff or keys['volume_up'] & 0xff == 0:
+                    problems.add(f'{rel} [buttons]', f'volume_up = {keys["volume_up"]:#x}: SPMI slave << 8 | the high byte '
+                                                     "of the peripheral's registers (0x18d: slave 1, registers 0x8d00)")
+                if keys['pon'] == keys['volume_up']:
+                    problems.add(f'{rel} [buttons]', 'pon and volume_up are two peripherals')
+            elif not 0 <= keys['volume_up_gpio'] <= 255:
+                problems.add(f'{rel} [buttons]', 'volume_up_gpio is a pin of the SoC, 0 to 255')
         clock = data.get('rtc')
         if clock is not None and (not 0 < clock['peripheral'] <= 0xfff or clock['peripheral'] & 0xff == 0):
             problems.add(f'{rel} [rtc]', f'peripheral = {clock["peripheral"]:#x}: SPMI slave << 8 | the high byte of the '
@@ -1058,7 +1082,11 @@ def table_text(socs, boards):
         keys = board.get('buttons')
         if keys:
             names = ''.join(f', .{key} = {c_string(keys[key])}' for key in ('pon_name', 'volume_up_name') if key in keys)
-            out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up = {keys["volume_up"]:#05x}{names} }},')
+            if 'volume_up_gpio' in keys:
+                out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up_is_tlmm = 1, '
+                           f'.volume_up_gpio = {keys["volume_up_gpio"]}{names} }},')
+            else:
+                out.append(f'\t\t.buttons = {{ .pon = {keys["pon"]:#05x}, .volume_up = {keys["volume_up"]:#05x}{names} }},')
         clock = board.get('rtc')
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
@@ -1118,6 +1146,25 @@ def table_text(socs, boards):
                 f'.analog_enable = {wired.get("analog_enable", -1)},',
                 f'\t\t\t{supplies.strip() + " " if supplies else ""}.analog_mv = {wired.get("analog_millivolts", 0)},',
                 f'\t\t\t.max_x = {wired["coordinates"][0]}, .max_y = {wired["coordinates"][1]},',
+                '\t\t},',
+            ]
+        tcm = board.get('touch_tcm')
+        if tcm:
+            clks, pins, img = tcm['clocks'], tcm['bus_pins'], tcm.get('image', [0, 0])
+            io_sup = f'.io_supply = {c_string(tcm["io_supply"])}, ' if 'io_supply' in tcm else ''
+            out += [
+                '\t\t.touch_tcm = {',
+                f'\t\t\t.serial_engine = {tcm["serial_engine"]:#010x}, .gpi = {tcm["gpi"]:#010x}, '
+                f'.gpi_ee_offset = {tcm["gpi_ee_offset"]:#x}, .gpii = {tcm["gpii"]},',
+                f'\t\t\t.gpi_stream = {tcm["streams"][0]:#x}, .qup_stream = {tcm["streams"][1]:#x}, '
+                f'.ufs_stream = {tcm["ufs_stream"]:#x},',
+                f'\t\t\t.m_ahb_clock = {clks[0]:#x}, .s_ahb_clock = {clks[1]:#x}, .core_clock = {clks[2]:#x}, '
+                f'.core2x_clock = {clks[3]:#x}, .se_clock = {clks[4]:#x}, .se_rcg = {clks[5]:#x},',
+                f'\t\t\t.vote_register = {tcm["vote_register"]:#x}, .vote = {{ {", ".join(str(b) for b in tcm["votes"])} }},',
+                f'\t\t\t.bus_pin = {{ {", ".join(str(p) for p in pins)} }}, .bus_function = {tcm["bus_function"]},',
+                f'\t\t\t.interrupt = {tcm["interrupt"]}, .reset = {tcm["reset"]}, .analog_enable = {tcm.get("analog_enable", -1)},',
+                f'\t\t\t{io_sup}.max_x = {tcm["coordinates"][0]}, .max_y = {tcm["coordinates"][1]}, '
+                f'.rows = {img[0]}, .cols = {img[1]},',
                 '\t\t},',
             ]
         amps = board.get('speaker')
@@ -1243,6 +1290,9 @@ def platforms_text(socs, boards):
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
                    f'.fb_base = {loader.get("fb_base", 0):#010x}']
+        if 'cpu_mpidrs' in platform:
+            mp = ', '.join(f'{v:#x}' for v in platform['cpu_mpidrs'][:8])
+            fields += ['.has_mpidrs = 1', f'.cpu_mpidrs = {{ {mp} }}']
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

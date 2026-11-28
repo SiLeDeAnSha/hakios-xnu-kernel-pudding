@@ -34,6 +34,7 @@
 #define SCMI_PERF_LIMITS_GET    0x6
 #define SCMI_PERF_LEVEL_SET     0x7
 #define SCMI_PERF_LEVEL_GET     0x8
+#define SCMI_PERF_DESCRIBE_FC   0xb
 #define SCMI_DOMAINS_MAX  4
 
 static vm_offset_t scmi_shmem, scmi_mailbox;
@@ -41,7 +42,16 @@ static uint32_t scmi_token, scmi_doorbell;
 static unsigned scmi_domains;                   /* domains with their level, limits and level indexing known */
 static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
 static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
+static uint32_t scmi_sustained[SCMI_DOMAINS_MAX]; /* sustained_perf_level from PERFORMANCE_DOMAIN_ATTRIBUTES */
 static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
+static struct {
+	bool        valid;
+	vm_offset_t reg;
+	bool        has_db;
+	vm_offset_t db_reg;
+	uint32_t    db_set;
+	uint32_t    db_preserve;
+} scmi_fc_set[SCMI_DOMAINS_MAX];
 static LCK_GRP_DECLARE(scmi_lock_group, "hakios-scmi-perf");
 static LCK_MTX_DECLARE(scmi_lock, &scmi_lock_group);   /* one message on the channel at a time */
 
@@ -129,6 +139,7 @@ hakios_scmi_perf_init(void)
 		return;
 	}
 	scmi_doorbell = board->scmi_perf.doorbell;
+	PE_parse_boot_argn("scmi_doorbell", &scmi_doorbell, sizeof(scmi_doorbell));
 	if (!board->scmi_perf.shmem || !board->scmi_perf.mailbox ||
 	    scmi_doorbell > SCMI_MAILBOX_SIZE - sizeof(uint32_t) || (scmi_doorbell & 3)) {
 		hakios_say("scmi-perf: invalid channel description\n");
@@ -151,13 +162,15 @@ hakios_scmi_perf_init(void)
 	    version >> 16, version & 0xffff, domains);
 	for (uint32_t domain = 0; domain < domains; domain++) {
 		uint32_t level = 0, limits[2] = { 0, 0 }, attr[4];
+		uint32_t sustained = 0;
 		bool have_level, have_limits, indexed = false;
 
 		/* what this agent may do with the domain, as the firmware says (PERFORMANCE_DOMAIN_ATTRIBUTES) */
 		if (scmi_query(SCMI_PERF_DOMAIN_ATTRIBUTES, &domain, 1, attr, 4, &words) == 0 && words >= 1) {
+			sustained = words >= 4 ? attr[3] : 0;
 			hakios_say("scmi-perf: domain %u attributes %#x: set limits %u, set level %u, fast channels %u, "
 			    "level indexing %u, sustained %u kHz at level %u\n", domain, attr[0], attr[0] >> 31, (attr[0] >> 30) & 1,
-			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, words >= 4 ? attr[3] : 0);
+			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, sustained);
 			indexed = (attr[0] >> 25) & 1;
 		}
 
@@ -185,6 +198,7 @@ hakios_scmi_perf_init(void)
 		}
 		scmi_found[domain] = scmi_now[domain] = level;
 		scmi_top[domain] = limits[0];
+		scmi_sustained[domain] = sustained;
 		scmi_floor[domain] = MAX(level, limits[1]);
 		scmi_domains++;
 	}
@@ -193,6 +207,7 @@ hakios_scmi_perf_init(void)
 			int status = scmi_set(domain, scmi_top[domain]);
 			uint32_t level = 0;
 
+			delay_for_interval(2, NSEC_PER_MSEC);
 			lck_mtx_lock(&scmi_lock);
 			if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) != 0 || words < 1) {
 				level = UINT32_MAX;
@@ -200,6 +215,71 @@ hakios_scmi_perf_init(void)
 			lck_mtx_unlock(&scmi_lock);
 			hakios_say("scmi-perf: domain %u asked for level %u: status %d, now %d\n", domain,
 			    scmi_top[domain], status, (int)level);
+			if (status == 0 && level == scmi_found[domain] &&
+			    scmi_sustained[domain] > scmi_found[domain] && scmi_sustained[domain] < scmi_top[domain]) {
+				status = scmi_set(domain, scmi_sustained[domain]);
+				delay_for_interval(2, NSEC_PER_MSEC);
+				lck_mtx_lock(&scmi_lock);
+				if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) != 0 || words < 1) {
+					level = UINT32_MAX;
+				}
+				lck_mtx_unlock(&scmi_lock);
+				hakios_say("scmi-perf: domain %u fallback sustained level %u: status %d, now %d\n", domain,
+				    scmi_sustained[domain], status, (int)level);
+				if (status == 0 && level > scmi_found[domain]) {
+					scmi_top[domain] = scmi_sustained[domain];
+				}
+			}
+			if (level == scmi_found[domain]) {
+				uint32_t fc_in[2] = { domain, SCMI_PERF_LEVEL_SET }, fc_out[12] = { 0 };
+				int fc_st;
+
+				lck_mtx_lock(&scmi_lock);
+				fc_st = scmi_query(SCMI_PERF_DESCRIBE_FC, fc_in, 2, fc_out, 12, &words);
+				lck_mtx_unlock(&scmi_lock);
+				if (fc_st == 0 && words >= 5) {
+					uint64_t fc_addr = (uint64_t)fc_out[2] | ((uint64_t)fc_out[3] << 32);
+					uint64_t db_addr = words >= 7 ? ((uint64_t)fc_out[5] | ((uint64_t)fc_out[6] << 32)) : 0;
+					uint32_t db_set = words >= 8 ? fc_out[7] : 0;
+					uint32_t db_pres = words >= 10 ? fc_out[9] : 0;
+					bool has_db = (fc_out[0] & 1u) != 0 && db_addr != 0;
+
+					hakios_say("scmi-perf: domain %u fastchannel SET: attr %#x addr %#llx db %#llx set %#x pres %#x\n",
+					    domain, fc_out[0], fc_addr, db_addr, db_set, db_pres);
+					if (fc_addr != 0 && fc_out[4] == 4) {
+						vm_offset_t reg = ml_io_map(fc_addr, 4);
+						vm_offset_t db_reg = has_db ? ml_io_map(db_addr, 4) : 0;
+
+						if (reg != 0 && (!has_db || db_reg != 0)) {
+							scmi_fc_set[domain].valid = true;
+							scmi_fc_set[domain].reg = reg;
+							scmi_fc_set[domain].has_db = has_db;
+							scmi_fc_set[domain].db_reg = db_reg;
+							scmi_fc_set[domain].db_set = db_set;
+							scmi_fc_set[domain].db_preserve = db_pres;
+
+							*(volatile uint32_t *)reg = scmi_top[domain];
+							hakios_barrier();
+							if (has_db) {
+								uint32_t v = *(volatile uint32_t *)db_reg;
+								*(volatile uint32_t *)db_reg = (v & db_pres) | db_set;
+								hakios_barrier();
+							}
+							delay_for_interval(2, NSEC_PER_MSEC);
+							lck_mtx_lock(&scmi_lock);
+							if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) != 0 || words < 1) {
+								level = UINT32_MAX;
+							}
+							lck_mtx_unlock(&scmi_lock);
+							hakios_say("scmi-perf: domain %u fastchannel level %u -> now %d (reg=%u)\n",
+							    domain, scmi_top[domain], (int)level, *(volatile uint32_t *)reg);
+							if (level > scmi_found[domain] && level != UINT32_MAX) {
+								scmi_now[domain] = scmi_top[domain];
+							}
+						}
+					}
+				}
+			}
 			/*
 			 * Not raised (or not known to be): thermal=2 starts from the top, and its first step down would ask for
 			 * the top less one -- above where the domain is, while the phone is hot. Its top is the level found, so
@@ -259,6 +339,16 @@ hakios_scmi_perf_quiesce(void)
 
 		if (scmi_now[domain] == scmi_found[domain]) {
 			continue;
+		}
+		if (scmi_fc_set[domain].valid) {
+			*(volatile uint32_t *)scmi_fc_set[domain].reg = scmi_found[domain];
+			hakios_barrier();
+			if (scmi_fc_set[domain].has_db) {
+				uint32_t v = *(volatile uint32_t *)scmi_fc_set[domain].db_reg;
+				*(volatile uint32_t *)scmi_fc_set[domain].db_reg =
+				    (v & scmi_fc_set[domain].db_preserve) | scmi_fc_set[domain].db_set;
+				hakios_barrier();
+			}
 		}
 		status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
 		if (status == 0) {

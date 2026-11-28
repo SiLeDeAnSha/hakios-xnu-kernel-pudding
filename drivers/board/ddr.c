@@ -235,9 +235,9 @@ void
 hakios_ddr_init(bool with_cpufreq)
 {
 	uint32_t level = 2;
+	bool explicit = PE_parse_boot_argn("ddr", &level, sizeof(level));
 
-	PE_parse_boot_argn("ddr", &level, sizeof(level));
-	if (level == 0 || (level == 2 && !with_cpufreq)) {
+	if (level == 0 || (level == 2 && !with_cpufreq && !explicit)) {
 		return;                 /* not asked for: nothing read, nothing said */
 	}
 	if (!hakios_board_has(HAKIOS_HAS_DDR_RPMH)) {

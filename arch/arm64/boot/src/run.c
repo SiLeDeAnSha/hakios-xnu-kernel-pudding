@@ -164,7 +164,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			int idx = c[8] - '0';
+			kernel_mpidr = PLAT->has_mpidrs && idx < PLAT->cores ? (uint64_t)PLAT->cpu_mpidrs[idx] :
+			    (uint64_t)idx << PLAT->core_shift;
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -560,23 +562,57 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
+	int cpu_index[8] = { 0 };
 	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
 
-	if (more_cores) {
-		for (int distance = 1; distance < plat->cores; distance++) {
-			for (int side = 0; side < 2; side++) {
-				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
-				int64_t state;
+	if (plat->has_mpidrs) {
+		for (int c = 0; c < plat->cores && c < 8; c++) {
+			if ((uint64_t)plat->cpu_mpidrs[c] == kernel_mpidr) {
+				boot_core = c;
+				break;
+			}
+		}
+	}
+	cpu_index[0] = boot_core;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
-					continue;
+	if (more_cores) {
+		if (plat->has_mpidrs) {
+			/* List big/prime cores first (not in small_cores), then remaining small cores. */
+			for (int pass = 0; pass < 2; pass++) {
+				for (int core = 0; core < plat->cores && core < 8; core++) {
+					uint64_t mpidr = plat->cpu_mpidrs[core];
+					int is_small = (plat->small_cores & (1u << core)) != 0;
+					int64_t state;
+
+					if (is_small != pass || mpidr == this_mpidr || mpidr == kernel_mpidr) {
+						continue;
+					}
+					state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+					if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+						cpu_index[cpu_count] = core;
+						cpu_mpidr[cpu_count++] = mpidr;
+					} else if (state >= 0) {
+						print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+					}
 				}
-				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
-				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
-					cpu_mpidr[cpu_count++] = mpidr;
-				} else if (state >= 0) {
-					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+			}
+		} else {
+			for (int distance = 1; distance < plat->cores; distance++) {
+				for (int side = 0; side < 2; side++) {
+					int core = side == 0 ? boot_core + distance : boot_core - distance;
+					uint64_t mpidr = (uint64_t)core << plat->core_shift;
+					int64_t state;
+
+					if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+						continue;
+					}
+					state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+					if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+						cpu_index[cpu_count] = core;
+						cpu_mpidr[cpu_count++] = mpidr;
+					} else if (state >= 0) {
+						print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
+					}
 				}
 			}
 		}
@@ -602,7 +638,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if (plat->small_cores & (1u << (cpu_index[i] & 31))) {
 			dt_prop_u32(&w, "small-core", 1);
 		}
 		dt_end(&w);

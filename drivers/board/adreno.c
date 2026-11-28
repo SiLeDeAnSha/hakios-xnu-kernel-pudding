@@ -3138,9 +3138,40 @@ gpu_block_stop(void)
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
  * its to use.
  */
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+extern void hakios_gen8_stop(void);
+extern void hakios_gen8_quiesce(void);
+extern void hakios_gen8_minute(void);
+extern uint32_t hakios_gen8_core_mhz(void);
+extern bool hakios_gen8_ready(void);
+extern bool hakios_gen8_parameter(uint32_t which, uint64_t *value);
+extern uint64_t hakios_gen8_address(uint64_t size);
+extern void hakios_gen8_address_free(uint64_t address, uint64_t size);
+extern void hakios_gen8_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
+    uint64_t *lost, uint32_t *refused);
+extern bool hakios_gen8_map(uint64_t address, uint64_t phys, bool read_only);
+extern void hakios_gen8_mapped(void);
+extern bool hakios_gen8_unmap(uint64_t address, uint64_t size);
+extern void hakios_gen8_to_memory(void *start, uint64_t size);
+extern uint32_t hakios_gen8_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+extern bool hakios_gen8_done(uint32_t fence);
+extern uint32_t hakios_gen8_last(void);
+extern void hakios_gen8_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+extern void hakios_gen8_report(const char *why);
+extern bool hakios_gen8_recover(void);
+extern void hakios_gen8_gpu_stop(void);
+#define GEN8_ACTIVE() hakios_board_has(HAKIOS_HAS_GPU_GEN8)
+#endif
+
 void
 hakios_adreno_quiesce(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_quiesce();
+		return;
+	}
+#endif
 	if (cx_off) {
 		return;
 	}
@@ -3330,6 +3361,12 @@ static void gpu_block_stop(void);
 void
 hakios_gpu_stop(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_gpu_stop();
+		return;
+	}
+#endif
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3354,6 +3391,12 @@ hakios_gpu_stop(void)
 void
 hakios_adreno_stop(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_stop();
+		return;
+	}
+#endif
 	uint32_t dirty = 0;
 
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
@@ -3364,6 +3407,11 @@ hakios_adreno_stop(void)
 bool
 hakios_gpu_ready(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_ready();
+	}
+#endif
 	return gpu_kept;
 }
 
@@ -3375,6 +3423,11 @@ hakios_gpu_ready(void)
 uint32_t
 hakios_adreno_core_mhz(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_core_mhz();
+	}
+#endif
 	uint32_t hz;
 
 	if (!gpu_kept || !core_is_on) {
@@ -3388,6 +3441,11 @@ hakios_adreno_core_mhz(void)
 bool
 hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_parameter(which, value);
+	}
+#endif
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
@@ -3447,6 +3505,11 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 hakios_gpu_address(uint64_t size)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_address(size);
+	}
+#endif
 	/*
 	 * (a size of 0, or one within a granule of 2^64, made a span of 0: an address given and not taken from the free
 	 * list, given again to the next buffer, and its free later a hole of nothing that made the real one's look freed twice)
@@ -3477,6 +3540,12 @@ hakios_gpu_address(uint64_t size)
 void
 hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_address_free(address, size);
+		return;
+	}
+#endif
 	unsigned at;
 
 	size = gpu_address_span(size);
@@ -3528,6 +3597,12 @@ void
 hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
     uint32_t *refused)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_space(used, live, largest, holes, most, lost, refused);
+		return;
+	}
+#endif
 	*largest = 0;
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size > *largest) {
@@ -3546,18 +3621,34 @@ hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
 bool
 hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_map(address, phys, read_only);
+	}
+#endif
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
 void
 hakios_gpu_mapped(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_mapped();
+		return;
+	}
+#endif
 	space_commit(&core_space);
 }
 
 bool
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_unmap(address, size);
+	}
+#endif
 	uint32_t context = smmu_context(&core_space);
 
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
@@ -3585,6 +3676,12 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 void
 hakios_gpu_to_memory(void *start, uint64_t size)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_to_memory(start, size);
+		return;
+	}
+#endif
 	to_memory((vm_offset_t)start, size);
 }
 
@@ -3592,6 +3689,11 @@ hakios_gpu_to_memory(void *start, uint64_t size)
 bool
 hakios_gpu_done(uint32_t fence)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_done(fence);
+	}
+#endif
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 
 	to_memory((vm_offset_t)word, 4);
@@ -3601,6 +3703,11 @@ hakios_gpu_done(uint32_t fence)
 uint32_t
 hakios_gpu_last(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_last();
+	}
+#endif
 	return gpu_fence;
 }
 
@@ -3659,6 +3766,12 @@ gpu_times(void)
 void
 hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_worked(microseconds, submissions, by);
+		return;
+	}
+#endif
 	gpu_times();
 	*microseconds = gpu_ticks * 10 / 192;
 	*submissions = gpu_timed_count;
@@ -3676,6 +3789,11 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_submit(addresses, words, count);
+	}
+#endif
 	uint32_t wanted, room = 0;
 
 	if (count > RING_WORDS / 4) {
@@ -3735,6 +3853,12 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 void
 hakios_gpu_report(const char *why)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_report(why);
+		return;
+	}
+#endif
 	uint32_t context = smmu_context(&core_space);
 
 	if (!gpu_kept) {
@@ -3812,6 +3936,11 @@ hakios_gpu_report(const char *why)
 bool
 hakios_gpu_recover(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_recover();
+	}
+#endif
 	uint32_t fence_status;
 
 	if (!gpu_kept || !gpu_recover) {
@@ -3921,6 +4050,12 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
 void
 hakios_adreno_minute(void)
 {
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_minute();
+		return;
+	}
+#endif
 	int32_t tenths[2];
 
 	if (!gpu_kept || tsens.phys == 0) {
@@ -3964,7 +4099,7 @@ hakios_adreno_minute(void)
  * count although the register that enables them reads 0; the line counter goes from 0 to 2431,
  * 429 lines in 1.47 ms. (The first clock is found off again by the next kernel.)
  */
-static struct block dispcc = { "dispcc", 0, 0x4000 };                   /* soc: clocks { } dispcc */
+static struct block dispcc = { "dispcc", 0, 0x20000 };                  /* soc: clocks { } dispcc */
 static struct block disp_intf;                                          /* the interface the panel hangs on */
 #define GCC_DISP_AHB_CBCR       (hakios_board()->clocks.gcc_disp_ahb_cbcr)      /* gcc_disp_ahb_clk */
 /*
@@ -4304,7 +4439,7 @@ hakios_adreno_init(void)
 			uint32_t cfg = rd(gcc.base + board->clocks.gcc_disp_ahb_cbcr);
 			printf("display-clocks: gcc display ahb %#x\n", cfg);
 			if (cfg & 1) {
-				vm_offset_t cc = ml_io_map(board->clocks.dispcc, 0x5000);
+				vm_offset_t cc = ml_io_map(board->clocks.dispcc, 0x20000);
 				if (cc) {
 					uint32_t gdsc = rd(cc + board->clocks.dispcc_mdss_gdscr), ahb = rd(cc + board->clocks.dispcc_mdss_ahb_cbcr);
 					printf("display-clocks: gdsc %#x mdss ahb %#x\n", gdsc, ahb);

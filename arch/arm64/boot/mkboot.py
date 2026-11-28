@@ -56,9 +56,19 @@ def uefi_board(name):
 
 
 def boot_image(kernel, header_version):
-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
+    """An Android boot image, version 0, 1, 2 or 4, of a kernel and (for v0-v2) the placeholder ramdisk."""
+    if header_version == 4:
+        # Android boot_img_hdr_v4: magic(8) + kernel_size + ramdisk_size(0) + os_version(0x220001ab) + header_size(1584)
+        # + reserved[4] + header_version(4) + cmdline[1536] + signature_size(0) = 1584 bytes
+        # Note: Xiaomi 17 SM8850 ABL rejects os_version=0 on v4 fastboot boot with Invalid Parameter.
+        page4 = 4096
+        header = struct.pack('<8sIIII4II1536sI', b'ANDROID!', len(kernel), 0, 0x220001ab, 1584, 0, 0, 0, 0, 4, b'', 0)
+        assert len(header) == 1584
+        def pad4(data):
+            return data + b'\0' * (-len(data) % page4)
+        return pad4(header) + pad4(kernel)
     if header_version not in (0, 1, 2):
-        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
+        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1, 2 and 4 are made here')
     sha = hashlib.sha1()
     for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
         sha.update(part)
@@ -91,7 +101,8 @@ def pack(shim, image, dtb, payload, uefi):
     if len(shim) < 64 or shim[56:60] != b'ARMd':
         raise SystemExit('mkboot.py: the shim is not an arm64 image (no ARMd at 56)')
     at, size = struct.unpack_from('<QQ', shim, 8)
-    if (at, size) != (uefi['fd_base'], uefi['fd_size']):
+    hdr_ver = uefi.get('header_version', 1)
+    if (at not in (0, uefi['fd_base'])) or size < uefi['fd_size']:
         raise SystemExit(f'mkboot.py: the shim puts the UEFI at {at:#x}, {size:#x} bytes; uefi {{ }} says '
                          f'{uefi["fd_base"]:#x}, {uefi["fd_size"]:#x}')
     if payload and payload[:4] != PAYLOAD_MAGIC:
@@ -101,7 +112,14 @@ def pack(shim, image, dtb, payload, uefi):
                          f'it. Send big images over USB instead (bench ramdisk)')
     blob = shim + image + payload
     blob += b'\0' * (-len(blob) % 16)
-    return boot_image(gzip.compress(blob, 6, mtime=0) + dtb, uefi.get('header_version', 1))
+    if hdr_ver == 4:
+        # Android boot v4 on SM8850 ABL expects uncompressed raw arm64 Image (no gzip, no appended DTB)
+        # Patch arm64 Image header image_size (offset 16) to exact 4K-aligned blob size so ABL never rejects oversized image_size.
+        ba = bytearray(blob)
+        aligned_sz = (len(ba) + 0xFFF) & ~0xFFF
+        struct.pack_into('<Q', ba, 16, aligned_sz)
+        return boot_image(bytes(ba), 4)
+    return boot_image(gzip.compress(blob, 6, mtime=0) + dtb, hdr_ver)
 
 
 def main():
