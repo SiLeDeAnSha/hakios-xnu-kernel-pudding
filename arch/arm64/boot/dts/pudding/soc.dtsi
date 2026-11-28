@@ -31,14 +31,16 @@
 		tlmm = <0x0f100000>;
 	};
 
-	// The PMIC arbiter v8 (qcom,spmi-pmic-arb@c400000): chnl_map at 0x0c403000, chnl_owner (cnfg) at 0x0c42a000.
+	// The PMIC arbiter v8 (qcom,canoe-spmi-pmic-arb@c400000): chnl_map at 0x0c403000,
+	// spmi0_bus chnl_owner (cnfg) at 0x0c42a000, spmi1_bus chnl_owner (cnfg1) at 0x0c43b000.
 	spmi {
 		core = <0x0c400000>;            // "core"
-		channel-map = <0x0c403000>;     // "chnl_map" (v8)
-		cnfg = <0x0c42a000>;            // "chnl_owner" (v8)
-		observer = <0x0c4c0000>;        // "obsrvr": reads
+		channel-map = <0x0c403000>;     // "chnl_map" (v8, shared across buses)
+		cnfg = <0x0c42a000>;            // "chnl_owner" of spmi0_bus (v8)
+		cnfg1 = <0x0c43b000>;           // "chnl_owner" of spmi1_bus (v8: pmih010x@7, pmh0104@9, pm8010@c)
+		observer = <0x0c4c0000>;        // "obsrvr": reads (shared across buses)
 		ee = <0>;                       // qcom,ee
-		channels = <0x0c900000>;        // "chnls": writes
+		channels = <0x0c900000>;        // "chnls": writes (shared across buses)
 	};
 
 	// RPMh command database (aop_cmd_db_region) and APPS RSC drv-2 (v4.3).

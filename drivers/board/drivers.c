@@ -145,6 +145,9 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
 	}
+	if (CONFIG_HAPTIC_QCOM_HV) {
+		hakios_haptic_qcom_init();  /* boot-arg haptic=N: Qualcomm PMIC HV-Haptics over SPMI */
+	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}

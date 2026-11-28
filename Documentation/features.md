@@ -35,6 +35,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `touch-synaptics-tcm` | `pins { }`; `clocks { }`; `smmu { }`; `rpmh { }` | `touch-tcm { }`: `serial-engine`, `gpi`, `gpi-ee-offset`, `gpii`, `streams`, `ufs-stream`, `clocks`, `vote-register`, `votes`, `bus-pins`, `bus-function`, `interrupt`, `reset`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | nothing | `gpu=1` |
+| `haptic-qcom-hv` | `spmi { }`: `channels` | `haptic-hv { }`: `cfg`, `pattern`, `vmax-mv`, `lra-period-us` | `haptic=1 looks; haptic=3 pulse; haptic=5 for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

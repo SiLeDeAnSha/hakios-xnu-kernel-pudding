@@ -57,6 +57,9 @@ void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at th
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void hakios_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void hakios_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */
+void hakios_haptic_qcom_init(void);    /* boot-arg haptic=N: Qualcomm PMIC HV-Haptics over SPMI (bsd/dev/board/haptic_qcom.c) */
+void hakios_haptic_qcom_quiesce(void); /* EN_CTL/SPMI_PLAY forced off: at the run's end and on a panic's way out */
+void hakios_haptic_qcom_pretend(uint32_t peak); /* test stand-in for Darwin's Actuator waveform */
 void hakios_torch_init(void);          /* boot-arg torch=N: the phone's flashlight (bsd/dev/board/torch.c) */
 void hakios_torch_quiesce(void);       /* the light off: at the run's end and on a panic's way out */
 void hakios_camera_init(void);         /* boot-arg cam=N: the phone's cameras (bsd/dev/board/camera.c) */

@@ -122,6 +122,47 @@ v8_not_taken(void)
 	CHECK(!hakios_spmi_map(&arb), "a second bus of a version 8 arbiter: not taken");
 }
 
+/* version 8 dual-bus: bus 0 uses cnfg (APIDs 0..23), bus 1 uses cnfg1 (APIDs 24..39), multi-byte write works */
+static void
+v8_dual_bus(void)
+{
+	static struct hakios_board dual_board;
+	static struct spmi_peripheral bus1_hap = { .id = 0x7f0, .bus = 1 };
+	static struct spmi_peripheral bus0_same = { .id = 0x7f0, .bus = 0 };
+	struct hakios_spmi arb0, arb1;
+	uint8_t rbuf[4] = { 0 }, wbuf[4] = { 0x11, 0x22, 0x33, 0x44 };
+	vm_offset_t w1;
+
+	version_8();
+	dual_board = *hakios_board();
+	dual_board.spmi.cnfg1 = dual_board.spmi.cnfg + 0x11000;
+	found = &dual_board;
+	spmi.cnfg1 = dual_board.spmi.cnfg1;
+	spmi.bus_channels[0] = 24;
+	spmi.bus_channels[1] = 16;
+	bus0_same.reg[0x01] = 0xaa;
+	bus1_hap.reg[0x01] = 0x05;
+	spmi_channel(4, &bus0_same, 0);
+	spmi_channel(24 + 3, &bus1_hap, 1);     /* owned by another EE */
+	spmi_channel(24 + 7, &bus1_hap, 0);     /* owned by EE 0 */
+
+	CHECK(hakios_spmi_map_bus(&arb0, 0) && arb0.first == 0 && arb0.channels == 24, "bus 0 mapped: first=%u ch=%u",
+	    arb0.first, arb0.channels);
+	CHECK(hakios_spmi_map_bus(&arb1, 1) && arb1.first == 24 && arb1.channels == 16, "bus 1 mapped: first=%u ch=%u",
+	    arb1.first, arb1.channels);
+	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb0, 4)) == 0x7f0 && hakios_spmi_channel_owner(&arb0, 4) == 0, "bus 0 map/owner");
+	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb1, 3)) == 0x7f0 && hakios_spmi_channel_owner(&arb1, 3) == 1, "bus 1 ch3 owner=1");
+	CHECK(SPMI_ID_OF(hakios_spmi_channel_map(&arb1, 7)) == 0x7f0 && hakios_spmi_channel_owner(&arb1, 7) == 0, "bus 1 ch7 owner=0");
+	CHECK(hakios_spmi_observer(&arb1, 7) == dual_board.spmi.observer + (24 + 7) * 0x20, "bus 1 observer global APID offset");
+	CHECK(hakios_spmi_read(hakios_spmi_observer(&arb0, 4), 0x01, rbuf, 1) == NULL && rbuf[0] == 0xaa, "bus 0 read isolated");
+	CHECK(hakios_spmi_read(hakios_spmi_observer(&arb1, 7), 0x01, rbuf, 1) == NULL && rbuf[0] == 0x05, "bus 1 read hits bus 1 chip");
+	w1 = hakios_spmi_map_write(&arb1, 7);
+	CHECK(w1 == dual_board.spmi.channels + (24 + 7) * 0x200, "bus 1 write global APID offset");
+	CHECK(hakios_spmi_write_bytes(w1, 0x20, wbuf, 4) == NULL, "4-byte SPMI write succeeded");
+	CHECK(bus1_hap.reg[0x20] == 0x11 && bus1_hap.reg[0x23] == 0x44 && bus0_same.writes == 0, "4-byte write landed on bus 1 only");
+	CHECK(spmi.elsewhere == 0 && spmi.past_the_table == 0, "no out-of-bounds accesses (%u, %u)", spmi.elsewhere, spmi.past_the_table);
+}
+
 /* ---- version 7 ------------------------------------------------------------------------------------------ */
 
 /* (the same address as the chip's, on the arbiter's other bus: what a read or a write through the wrong bus's channel finds) */
@@ -401,7 +442,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "mapped", mapped }, { "channels_not_said", channels_not_said }, { "another_soc", another_soc }, { "no_arbiter", no_arbiter }, { "another_version", another_version },
 		{ "reads", reads }, { "writes", writes }, { "no_answer", no_answer }, { "statuses", statuses },
-		{ "v8_mapped", v8_mapped }, { "v8_reads_and_writes", v8_reads_and_writes }, { "v8_not_taken", v8_not_taken },
+		{ "v8_mapped", v8_mapped }, { "v8_reads_and_writes", v8_reads_and_writes }, { "v8_not_taken", v8_not_taken }, { "v8_dual_bus", v8_dual_bus },
 		{ "v7_mapped", v7_mapped }, { "v7_reads_and_writes", v7_reads_and_writes }, { "v7_first_bus", v7_first_bus },
 		{ "v7_not_taken", v7_not_taken }, { "second_bus_of_version_5", second_bus_of_version_5 },
 	};

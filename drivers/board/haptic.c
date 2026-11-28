@@ -920,8 +920,10 @@ hakios_haptic_init(void)
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
-		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		if (!hakios_board_has(HAKIOS_HAS_HAPTIC_QCOM_HV)) {
+			/* every address below is one phone's: not on a board that does not say it is wired the same */
+			say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		}
 		level = 0;
 		return;
 	}

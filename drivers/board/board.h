@@ -52,6 +52,7 @@ enum {
 	HAKIOS_HAS_TOUCH_FT3658U   = 1u << 6,   /* FocalTech FT3658U on SPI, wired as touch { } says (board/fts.c) */
 	HAKIOS_HAS_SPEAKER_AW88261 = 1u << 7,   /* two Awinic AW88261 amplifiers on I2C (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_HAPTIC_AW86927  = 1u << 8,   /* an Awinic AW86927 vibration motor driver (board/haptic.c) */
+	HAKIOS_HAS_HAPTIC_QCOM_HV  = 1u << 24,  /* a Qualcomm PMIC HV-Haptics module over SPMI (board/haptic_qcom.c) */
 	HAKIOS_HAS_TORCH_PM8350C   = 1u << 9,   /* the flash LED module of a PM8350C (board/torch.c) */
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
@@ -151,6 +152,7 @@ struct hakios_board {
 	struct {
 		uint32_t core, cnfg, observer;
 		uint32_t channel_map;           /* version 8: the table of channels; 0: versions 5 and 7 (in core) */
+		uint32_t cnfg1;                 /* version 8: second bus's chnl_owner table (spmi1_bus); 0: none */
 		uint32_t channels;              /* writes; 0: not given, and nothing here writes to a PMIC */
 		uint32_t ee;                    /* who this system is to the arbiter (the device tree's qcom,ee) */
 		uint32_t bus;                   /* version 7: which of the arbiter's two buses (qcom,bus-id); cnfg is that bus's */
@@ -237,6 +239,19 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+
+	/* Qualcomm PMIC HV-Haptics (board: haptic-hv { }): HAP_CFG/HAP_PTN/HBOOST peripherals on SPMI (feature "haptic-qcom-hv") */
+	struct {
+		uint8_t bus;                    /* SPMI bus index (0 or 1; 1 uses spmi.cnfg1 on arbiter v8) */
+		uint16_t cfg;                   /* HAPTICS_CFG peripheral (slave << 8 | high byte, e.g. 0x7f0) */
+		uint16_t pattern;               /* HAPTICS_PATTERN peripheral (e.g. 0x7f1) */
+		uint16_t hboost;                /* HBOOST peripheral (e.g. 0x7f2; 0 if externally powered) */
+		uint16_t vmax_mv;               /* maximum drive voltage in mV (qcom,vmax-mv; capped by driver) */
+		uint16_t lra_period_us;         /* open-loop LRA period in us (qcom,lra-period-us) */
+		uint16_t lra_f0_default;        /* nominal LRA resonant frequency in Hz (qcom,lra-f0-default) */
+		uint8_t brake_mode;             /* 0 OL, 1 CL, 2 predictive, 3 auto (qcom,brake-mode) */
+		uint8_t drv_sig_shape;          /* 0 square, 1 sine, 2 no-mod (qcom,drv-sig-shape) */
+	} haptic_hv;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

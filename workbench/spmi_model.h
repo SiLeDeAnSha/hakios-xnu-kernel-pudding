@@ -49,6 +49,7 @@ static struct spmi_model {
 	uint32_t core, cnfg, observer, channels;        /* observer: this system's part of the block */
 	uint32_t channel_map;           /* version 8: where its table of channels is (its cnfg a word a channel, its observer
 	                                 * and write channels closer together); 0: version 5 */
+	uint32_t cnfg1;                 /* version 8: second bus's chnl_owner table (spmi1_bus); 0: single bus */
 	bool v7;                        /* version 7: two buses, of which the test's SoC file names `bus' */
 	uint32_t bus, bus_channels[2];  /* ... and how many channels the arbiter says each bus has; the second's follow the first's */
 	uint32_t version, ee;
@@ -56,7 +57,7 @@ static struct spmi_model {
 	uint32_t map[SPMI_CHANNELS], owner[SPMI_CHANNELS];
 	struct spmi_peripheral *peripheral[SPMI_PERIPHERALS];
 	uint32_t status[SPMI_CHANNELS], data0[SPMI_CHANNELS], data1[SPMI_CHANNELS];     /* a channel's read */
-	uint32_t wstatus[SPMI_CHANNELS], wdata0[SPMI_CHANNELS];                         /* ... and its write */
+	uint32_t wstatus[SPMI_CHANNELS], wdata0[SPMI_CHANNELS], wdata1[SPMI_CHANNELS];  /* ... and its write */
 	unsigned transfers, writes, denied;
 	unsigned elsewhere;             /* accesses where nothing of the arbiter is, and commands that are none */
 	unsigned past_the_table;        /* reads of a channel's entry past the number the arbiter says it has (version 7: of an
@@ -70,10 +71,11 @@ static inline struct spmi_peripheral *
 spmi_peripheral_of(uint32_t channel)
 {
 	uint16_t id = (uint16_t)(spmi.map[channel] >> 8 & 0xfff);
-	uint32_t bus = spmi.v7 && channel >= spmi.bus_channels[0];
+	bool dual = spmi.v7 || (spmi.channel_map != 0 && spmi.cnfg1 != 0);
+	uint32_t bus = dual && channel >= spmi.bus_channels[0];
 
 	for (unsigned i = 0; i < SPMI_PERIPHERALS; i++) {
-		if (spmi.peripheral[i] != NULL && spmi.peripheral[i]->id == id && (!spmi.v7 || spmi.peripheral[i]->bus == bus)) {
+		if (spmi.peripheral[i] != NULL && spmi.peripheral[i]->id == id && (!dual || spmi.peripheral[i]->bus == bus)) {
 			return spmi.peripheral[i];
 		}
 	}
@@ -149,6 +151,7 @@ spmi_model_has(uintptr_t address)
 
 	return (spmi.core != 0 && address >= spmi.core && address < spmi.core + 0x2800) ||
 	       (spmi.cnfg != 0 && address >= spmi.cnfg && address < spmi.cnfg + tables) ||
+	       (spmi.cnfg1 != 0 && address >= spmi.cnfg1 && address < spmi.cnfg1 + tables) ||
 	       (spmi.channel_map != 0 && address >= spmi.channel_map && address < spmi.channel_map + tables) ||
 	       (spmi.observer != 0 && address >= spmi.observer && address < spmi.observer + 0x80 * SPMI_CHANNELS) ||
 	       (spmi.channels != 0 && address >= spmi.channels && address < spmi.channels + 0x10000ull * SPMI_CHANNELS);
@@ -179,24 +182,32 @@ spmi_get(struct spmi_peripheral *p, uint8_t reg)
 static inline uint32_t
 spmi_v8_rd(uintptr_t address)
 {
-	uint32_t said = spmi.says_channels ? spmi.says_channels - 1 : SPMI_CHANNELS;
+	uint32_t bus0 = spmi.cnfg1 != 0 ? spmi.bus_channels[0] : (spmi.says_channels ? spmi.says_channels - 1 : SPMI_CHANNELS);
+	uint32_t bus1 = spmi.cnfg1 != 0 ? spmi.bus_channels[1] : 0;
+	uint32_t total = bus0 + bus1;
 
 	if (address >= spmi.core && address < spmi.core + 0x1100) {
 		uint32_t reg = (uint32_t)(address - spmi.core);
 
-		return reg == 0x000 ? spmi.version : reg == 0x004 ? said : 0;
+		return reg == 0x000 ? spmi.version : reg == 0x004 ? bus0 : reg == 0x008 ? bus1 : 0;
 	}
 	if (address >= spmi.channel_map && address < spmi.channel_map + 0x8000) {
 		uint32_t n = (uint32_t)(address - spmi.channel_map) / 4;
 
-		spmi.past_the_table += n >= said;
+		spmi.past_the_table += n >= total;
 		return n < SPMI_CHANNELS ? spmi.map[n] >> 8 : 0;
 	}
 	if (address >= spmi.cnfg && address < spmi.cnfg + 0x8000) {
 		uint32_t n = (uint32_t)(address - spmi.cnfg) / 4;
 
-		spmi.past_the_table += n >= said;
+		spmi.past_the_table += n >= bus0;
 		return n < SPMI_CHANNELS ? spmi.owner[n] : 0;
+	}
+	if (spmi.cnfg1 != 0 && address >= spmi.cnfg1 && address < spmi.cnfg1 + 0x8000) {
+		uint32_t n = (uint32_t)(address - spmi.cnfg1) / 4;
+
+		spmi.past_the_table += n >= bus1;
+		return bus0 + n < SPMI_CHANNELS ? spmi.owner[bus0 + n] : 0;
 	}
 	if (address >= spmi.observer && address < spmi.observer + 0x20 * SPMI_CHANNELS) {
 		uint32_t channel = (uint32_t)(address - spmi.observer) / 0x20, reg = (uint32_t)(address - spmi.observer) % 0x20;
@@ -343,8 +354,12 @@ spmi_model_wr(uintptr_t address, uint32_t value)
 
 		if (reg == 0x10) {
 			spmi.wdata0[channel] = value;
-		} else if (reg == 0x00 && !(value & 1u << 27) && (value & 7) == 0) {
-			/* a write of one byte, by the system the channel is of */
+		} else if (reg == 0x14) {
+			spmi.wdata1[channel] = value;
+		} else if (reg == 0x00 && !(value & 1u << 27)) {
+			/* a write of 1..8 bytes, by the system the channel is of */
+			uint32_t count = (value & 7) + 1;
+
 			spmi.transfers++;
 			if (spmi.deaf) {
 				spmi.wstatus[channel] = 0;
@@ -357,20 +372,26 @@ spmi_model_wr(uintptr_t address, uint32_t value)
 				spmi.drop_writes--;
 				spmi.wstatus[channel] = SPMI_DONE | SPMI_DROPPED;
 			} else {
-				uint8_t which = (uint8_t)(value >> 4 & 0xff), byte = (uint8_t)spmi.wdata0[channel];
+				uint8_t base_reg = (uint8_t)(value >> 4 & 0xff);
+				uint32_t words[2] = { spmi.wdata0[channel], spmi.wdata1[channel] };
 
 				spmi.writes++;
 				p->writes++;
-				if (p->written != NULL) {
-					p->written(p, which, byte);
-				} else {
-					p->reg[which] = byte;
+				for (uint32_t i = 0; i < count; i++) {
+					uint8_t which = (uint8_t)((base_reg + i) & 0xff);
+					uint8_t byte = (uint8_t)(words[i / 4] >> (8 * (i % 4)));
+
+					if (p->written != NULL) {
+						p->written(p, which, byte);
+					} else {
+						p->reg[which] = byte;
+					}
 				}
 				spmi.wstatus[channel] = SPMI_DONE;
 			}
 		} else {
 			spmi.elsewhere++;
-			fprintf(stderr, "MODEL: a write of %#x at +%#x of channel %u: not a one-byte write\n", value, reg, channel);
+			fprintf(stderr, "MODEL: a write of %#x at +%#x of channel %u: not a write command\n", value, reg, channel);
 		}
 	} else {
 		spmi.elsewhere++;

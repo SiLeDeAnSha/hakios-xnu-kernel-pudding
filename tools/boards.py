@@ -95,7 +95,7 @@ SOC_SCHEMA = {
     'display': {'dsi0': (int, True), 'intf1': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
-             'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
+             'ee': (int, False), 'channel_map': (int, False), 'cnfg1': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
@@ -135,6 +135,9 @@ BOARD_SCHEMA = {
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
+    'haptic_hv': {'bus': (int, False), 'cfg': (int, True), 'pattern': (int, True), 'hboost': (int, False),
+                  'vmax_mv': (int, True), 'lra_period_us': (int, True), 'lra_f0_default': (int, False),
+                  'brake_mode': (int, False), 'drv_sig_shape': (int, False)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -200,11 +203,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'touch-synaptics-tcm': ('pins', 'clocks', 'smmu', 'rpmh'),
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                 'haptic-qcom-hv': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'haptic-qcom-hv')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -225,6 +229,7 @@ FEATURE_BOOTARGS = {
     'touch-synaptics-tcm': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
+    'haptic-qcom-hv': 'haptic=1 looks; haptic=3 pulse; haptic=5 for Darwin',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
@@ -237,7 +242,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_tcm',
                           'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu'}
@@ -245,6 +250,7 @@ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
 TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-synaptics-tcm')
+HAPTIC_CHIPS = ('haptic-aw86927', 'haptic-qcom-hv')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
@@ -344,6 +350,10 @@ def feature_needs(feature, board, soc):
     spmi, display = soc.get('spmi'), soc.get('display')
     if feature in WRITES_TO_PMIC and isinstance(spmi, dict) and 'channels' not in spmi:
         needs.append(f'channels in [spmi] of {soc_file}')
+    hap_hv = board.get('haptic_hv')
+    if feature == 'haptic-qcom-hv' and isinstance(hap_hv, dict) and hap_hv.get('bus', 0) == 1 and \
+            isinstance(spmi, dict) and spmi.get('channel_map') and 'cnfg1' not in spmi:
+        needs.append(f'cnfg1 in [spmi] of {soc_file} (its [haptic_hv] is on SPMI bus 1)')
     smmu = soc.get('smmu')
     if feature in STREAM_OF and isinstance(smmu, dict) and STREAM_OF[feature] not in smmu:
         needs.append(f'{STREAM_OF[feature]} in [smmu] of {soc_file}')
@@ -694,6 +704,24 @@ def load(problems=None):
                 problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255')
             if not 0 <= motor['f0_calibration'] <= 0x3f:
                 problems.add(f'{rel} [haptic]', 'f0_calibration is the six bits of the chip\'s trim register')
+        hap_hv = data.get('haptic_hv')
+        if hap_hv is not None:
+            if hap_hv.get('bus', 0) not in (0, 1):
+                problems.add(f'{rel} [haptic_hv]', 'bus is 0 or 1')
+            ppids = [hap_hv['cfg'], hap_hv['pattern']] + ([hap_hv['hboost']] if hap_hv.get('hboost') else [])
+            for key in ('cfg', 'pattern', 'hboost'):
+                if key in hap_hv and hap_hv[key] != 0 and (not 0 < hap_hv[key] <= 0xfff or hap_hv[key] & 0xff == 0):
+                    problems.add(f'{rel} [haptic_hv]', f'{key} = {hap_hv[key]:#x}: SPMI slave << 8 | peripheral high byte (e.g. 0x7f0)')
+            if len(set(ppids)) != len(ppids):
+                problems.add(f'{rel} [haptic_hv]', 'cfg, pattern and hboost must be distinct SPMI peripherals')
+            if not 100 <= hap_hv['vmax_mv'] <= 5000:
+                problems.add(f'{rel} [haptic_hv]', 'vmax_mv must be 100 to 5000 millivolts')
+            if not 1000 <= hap_hv['lra_period_us'] <= 20475:
+                problems.add(f'{rel} [haptic_hv]', 'lra_period_us must be 1000 to 20475 microseconds')
+            if hap_hv.get('brake_mode', 1) not in (0, 1, 2, 3):
+                problems.add(f'{rel} [haptic_hv]', 'brake_mode must be 0 to 3')
+            if hap_hv.get('drv_sig_shape', 1) not in (0, 1, 2):
+                problems.add(f'{rel} [haptic_hv]', 'drv_sig_shape must be 0, 1 or 2')
         imu = data.get('imu')
         if imu is not None:
             wires = [imu[key] for key in ('sda', 'scl', 'interrupt')]
@@ -862,6 +890,9 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in TOUCH_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in TOUCH_CHIPS if chip in data['features']) +
                          '" are drivers of different touch controllers: a board has one, list the one it has')
+        if sum(chip in data.get('features', []) for chip in HAPTIC_CHIPS) > 1:
+            problems.add(rel, 'features "' + '", "'.join(chip for chip in HAPTIC_CHIPS if chip in data['features']) +
+                         '" are drivers of different haptic motors: a board has one, list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -1036,6 +1067,7 @@ def table_text(socs, boards):
                        f'.observer = {spmi["observer"]:#010x}, .channels = {spmi.get("channels", 0):#010x}, '
                        f'.ee = {spmi.get("ee", 0)}'
                        + (f', .channel_map = {spmi["channel_map"]:#010x}' if spmi.get('channel_map') else '')
+                       + (f', .cnfg1 = {spmi["cnfg1"]:#010x}' if spmi.get('cnfg1') else '')
                        + (f', .bus = {spmi["bus"]}' if spmi.get('bus') else '') + ' },')
         adreno = soc.get('adreno')
         if adreno:
@@ -1095,6 +1127,13 @@ def table_text(socs, boards):
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
                        f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
+        hap_hv = board.get('haptic_hv')
+        if hap_hv:
+            out.append(f'\t\t.haptic_hv = {{ .bus = {hap_hv.get("bus", 0)}, .cfg = {hap_hv["cfg"]:#05x}, '
+                       f'.pattern = {hap_hv["pattern"]:#05x}, .hboost = {hap_hv.get("hboost", 0):#05x}, '
+                       f'.vmax_mv = {hap_hv["vmax_mv"]}, .lra_period_us = {hap_hv["lra_period_us"]}, '
+                       f'.lra_f0_default = {hap_hv.get("lra_f0_default", 0)}, '
+                       f'.brake_mode = {hap_hv.get("brake_mode", 1)}, .drv_sig_shape = {hap_hv.get("drv_sig_shape", 1)} }},')
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])

@@ -25,7 +25,7 @@
 	// gpu-gen8        an Adreno Gen8 GPU (e.g. Adreno 840v2 on SM8850) behind a GMU (gpu=1); needs adreno { } in the SoC file
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics-tcm, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics-tcm, speaker-aw88261, haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -211,6 +211,20 @@
 		// reset = <35>;                // the chip's node: reset-gpio
 		// interrupt = <18>;            // ... and irq-gpio
 		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
+	// };
+
+	// A Qualcomm PMIC HV-Haptics module over SPMI, for the feature "haptic-qcom-hv" (board/haptic_qcom.c):
+	// qcom,hv-haptics@f000 (HAP520/HAP525/HAP530, e.g. PMIH010x on SPMI bus 1).
+	// haptic-hv {
+		// bus = <1>;                   // optional: SPMI bus index (0 or 1; 1 uses spmi { cnfg1 } on arbiter v8)
+		// cfg = <0x7f0>;               // HAPTICS_CFG peripheral (slave << 8 | high byte of reg[0])
+		// pattern = <0x7f1>;           // HAPTICS_PATTERN peripheral (reg[1])
+		// hboost = <0x7f2>;            // optional: HBOOST peripheral (reg[2]; 0 if externally powered)
+		// vmax-mv = <1250>;            // qcom,vmax-mv (millivolts; driver enforces <= 1250 mV default cap)
+		// lra-period-us = <5714>;      // qcom,lra-period-us (open-loop LRA period in microseconds)
+		// lra-f0-default = <170>;      // optional: qcom,lra-f0-default (Hz)
+		// brake-mode = <1>;            // optional: qcom,brake-mode (0 OL, 1 CL, 2 predictive, 3 auto)
+		// drv-sig-shape = <1>;         // optional: qcom,drv-sig-shape (0 square, 1 sine, 2 no-mod)
 	// };
 
 	// The motion sensor, for the feature "imu-lsm6dso": an ST LSM6DSO (or LSM6DSOX) accelerometer and gyroscope on

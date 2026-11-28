@@ -46,9 +46,11 @@
 		channels = <0x0c600000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
 		ee = <0>;                       // qcom,ee; optional, 0 if left out
 		channel-map = <0>;              // arbiter version 8 only: its table of channels (the "core" node's
-		//                              // second block); cnfg is then the table of owners, observer and
-		//                              // channels 0x20 and 0x200 a channel (Linux spmi-pmic-arb.c).
+		//                              // second block); cnfg is then bus 0's table of owners, cnfg1 bus 1's,
+		//                              // observer and channels 0x20 and 0x200 a channel (Linux spmi-pmic-arb.c).
 		//                              // Optional; 0 or left out for versions 5 and 7
+		cnfg1 = <0>;                    // arbiter version 8 only: second bus's chnl_owner table (spmi1_bus);
+		//                              // optional, needed when a driver addresses peripherals on SPMI bus 1
 		bus = <0>;                      // arbiter version 7 only (two buses behind one arbiter): which of them,
 		//                              // qcom,bus-id of the node, or the place of the bus's node under the
 		//                              // arbiter's; cnfg above is then that bus's own. The

@@ -7,7 +7,7 @@
 	description = "Xiaomi 17 (pudding)";
 	soc = "sm8850";
 
-	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan";
+	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan", "haptic-qcom-hv";
 
 	// Physical buttons: PMK8850 PON Gen3 HLOS (power + volume down) and SoC TLMM GPIO 101 (volume up, active low).
 	buttons {
@@ -56,6 +56,19 @@
 	rtc {
 		peripheral = <0x061>;
 		name = "the PMK8850's RTC";
+	};
+
+	// Qualcomm PMIH010x HV-Haptics (HAP530_HV) on SPMI bus 1 slave 7, verified from Xiaomi 17 phone.dts.
+	haptic-hv {
+		bus = <1>;
+		cfg = <0x7f0>;
+		pattern = <0x7f1>;
+		hboost = <0x7f2>;
+		vmax-mv = <1250>;
+		lra-period-us = <5714>;
+		lra-f0-default = <170>;
+		brake-mode = <1>;
+		drv-sig-shape = <1>;
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
