@@ -7,7 +7,9 @@
 	description = "Xiaomi 17 (pudding)";
 	soc = "sm8850";
 
-	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan", "haptic-qcom-hv";
+	features = "buttons-pmic", "touch-synaptics-tcm", "gpu-gen8", "cpufreq-scmi", "ddr-rpmh", "display-scan",
+	    "haptic-qcom-hv", "bluetooth-wcn-uart", "adsp", "modem-sm8850", "speaker-cs35l43", "mic-wcd939x",
+	    "pcie-wifi-wcn786x", "camera-sm8850";
 
 	// Physical buttons: PMK8850 PON Gen3 HLOS (power + volume down) and SoC TLMM GPIO 101 (volume up, active low).
 	buttons {
@@ -71,7 +73,37 @@
 		drv-sig-shape = <1>;
 	};
 
-	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	// Qualcomm WCN786x ("Ganges") Bluetooth over QUPv3 wrapper 3 SE5 (qupv3_se18_4uart @ 0x1994000).
+	// Verified from Xiaomi 17 phone.dts + Android runtime (persist.vendor.qcom.bluetooth.soc=ganges, sde52).
+	bluetooth {
+		serial-engine = <0x01994000>;           // qupv3_se18_4uart (wrapper 3 SE5)
+		wrapper = <0x019c0000>;                 // qupv3_3_geni_se common regs (HW_VER at +4)
+		clocks = <0x233f0 0x233f4 0xa8630>;     // GCC halt_reg: wrap_3_m_ahb, wrap_3_s_ahb, wrap3_s5
+		clock-source = <0xa8640>;               // GCC cmd_rcgr: gcc_qupv3_wrap3_s5_clk_src (DFS-capable)
+		vote-register = <0x52018>;              // GCC APCS clock branch vote register
+		votes = <11 10 8 9 17>;                 // core_2x, core, m_ahb, s_ahb, wrap3_s5 bit numbers
+		uart-pins = <24 25 26 27>;              // TLMM CTS, RTS, TX, RX (qup3_se5_l0..l3)
+		uart-function = <1>;                    // pinctrl-kaanapali.c: qup3_se5 = func 1
+		enable-spmi-bus = <1>;                  // spmi-1 (arbiter@c400000/spmi@c437000, chnl_owner 0x0c43b000)
+		enable-ppid = <0x98c>;                  // pmh0104@9 pinctrl@8800 GPIO 5 (bt_en: 0x8800 + 4*0x100)
+		sw-ctrl = <18>;                         // TLMM GPIO 18 (qcom,bt-sw-ctrl-gpio)
+		supplies = "L2G_E0", "L3G_E0", "S1J_E1", "S2J_E1", "S7F_E0", "S8F_E0", "L6K_E1";
+		supply-mv = <1800 1200 892 892 1328 1876 1800>;
+		rf-clock = "C1A_E0";                    // rpmhcc RPMH_RF_CLK1 (bt_rf_clk1)
+		firmware = "fw";
+		rampatch = "gngbtfw20.tlv";
+		nvm = "gngbtnv20.bin";
+	};
+
+	// The audio DSP (SM8850 dual-image PAS: adsp_dtb PAS 0x24 @ 0xa1380000 512 KB + adsp PAS 1 @ 0xa1400000 85.5 MB).
+	adsp {
+		firmware = "fw";
+		memory = <0xa1400000>;
+		memory-size = <0x05580000>;
+		charge-counter-divisor = <1>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd939x": its reset pin is from the tree.
 	mic {
 		codec-reset = <161>;
 	};
@@ -93,7 +125,8 @@
 		cpus = <8>;
 		bootargs = "launchd_unsecure_cache=1", "small_cores_after=0", "fb_hz=120", "scmi_perf=2", "ddr=2", "gpu=1",
 		    "metal=1", "metal_profile=1", "metal_procs=backboardd", "vm_compression_limit=65536",
-		    "wifi=0", "cpufreq=0", "adsp=0", "sound=0", "cam=0", "haptic=0", "sensors=0",
+		    "wifi=0", "pcie_wifi=0", "bt=0", "cpufreq=0", "adsp=0", "modem=0", "sound=0", "mic=0",
+		    "speaker_probe=0", "cam=0", "cam8850=0", "haptic=0", "sensors=0",
 		    "backlight=0", "battery=0", "buttons=1", "touchscreen=1";
 	};
 };

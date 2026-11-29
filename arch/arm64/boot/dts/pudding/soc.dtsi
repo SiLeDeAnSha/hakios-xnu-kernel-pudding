@@ -43,6 +43,15 @@
 		channels = <0x0c900000>;        // "chnls": writes (shared across buses)
 	};
 
+	// The way to the SoC's other processors (SM8850 / Xiaomi 17 phone.dts).
+	ipc {
+		aoss = <0x0c300000>;            // power-controller@c300000 (qcom,aoss-qmp)
+		ipcc = <0x01106000>;            // qcom,ipcc@1106000
+		smem = <0x81d00000>;            // smem_region@81d00000
+		smem-size = <0x200000>;         // 2 MB
+		smem-lock = <0x01f43000>;       // tcsr_mutex@1f40000 hwlock 3 (0x01f40000 + 3 * 0x1000)
+	};
+
 	// RPMh command database (aop_cmd_db_region) and APPS RSC drv-2 (v4.3).
 	rpmh {
 		cmd-db = <0x81c60000>;
@@ -84,19 +93,19 @@
 		qfprom = <0x221c8000>;
 	};
 
-	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the
-	// SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and leaves the section commented
-	// out, with the SoundWire pins to fill in.
-	// lpass {
-		// tx-macro = <0x...>;          // TO FILL IN: tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
-		// va-macro = <0x...>;          // TO FILL IN: va-macro@3370000 (qcom,va-macro)
-		// tx-swr = <0x...>;            // TO FILL IN: the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		// tx-swr-hctl = <0x...>;       // TO FILL IN: ... and its hardware control register, its qcom,swrm-hctl-reg
-		// lpi = <0x07760000>;          // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
-		// lpi-slew = <0x07760000>;     // ... and that node's qcom,slew-reg
-		// swr-tx-pins = <0x...>;       // TO FILL IN: the TX SoundWire master's pins among them, its clock first, then its data
-		// swr-tx-slew = <0x...>;       // TO FILL IN: each pin's field in that slew register (the vendor's pinctrl-lpi.c)
-	// };
+	// The low-power audio subsystem's blocks on the microphones' path (SM8850 / Xiaomi 17 phone.dts).
+	// On SM8850, WCD939x TX slave sits on VA macro SoundWire master (swr2 @ 0x07630000, SWRM v2.0,
+	// no separate hctl reg) and LPI pin slew rate is per-pin bit 11 inside lpi_pinctrl@07760000.
+	lpass {
+		tx-macro = <0x06ae0000>;        // tx-macro@6AE0000
+		va-macro = <0x07660000>;        // va-macro@7660000
+		tx-swr = <0x07630000>;          // swr2: va_swr_master@7630000 (SWRM v2.0)
+		tx-swr-hctl = <0x0>;            // SWRM v2.0 has no qcom,swrm-hctl-reg
+		lpi = <0x07760000>;             // lpi_pinctrl@07760000 (23 GPIOs, stride 0x1000)
+		lpi-slew = <0x07760000>;        // SM8850: per-pin slew bit 11 in lpi_pinctrl (no separate global reg)
+		swr-tx-pins = <0 1 2 14>;       // LPI GPIO 0 (CLK), 1 (DATA0), 2 (DATA1), 14 (DATA2)
+		swr-tx-slew = <0 2 4 6>;        // schema placeholder; SM8850 driver uses per-pin bit 11
+	};
 
 	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
 	platform {

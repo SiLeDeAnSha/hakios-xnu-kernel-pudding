@@ -11,12 +11,15 @@
 static const struct hakios_board *b;
 static struct spmi_peripheral en;
 /* "second_bus": the enable GPIO on the second bus of a version 7 arbiter, and a GPIO at its address on the first */
-static bool on_second_bus;
+/* "spmi_v8_bus1_dfs": SM8850/pudding SPMI v8 bus 1 + GCC > 0x60000 + QUPv3 DFS + bt_return=1 */
+static bool on_second_bus, on_spmi_v8_bus1, ganges_cc_version, nvm_sanitize_test, ganges_fw_test;
 static struct spmi_peripheral namesake;
-static unsigned namesake_reads;
-static uint32_t engine[0x1000], clocks[0x60000 / 4];
+static unsigned namesake_reads, return_calls;
+static uint32_t engine[0x1000], clocks[0x1f5000 / 4], aoss_mem[0x400 / 4];
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
-static unsigned loopbacks, rx_cancels;
+static unsigned loopbacks, rx_cancels, rx_aborts, qmp_msgs_seen;
+static bool s_cancel_stuck;
+static char qmp_msgs[4][64];
 static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
 static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version, garbled;
 /* the engine's clocks off until the driver votes for them, and its registers read meanwhile (none is to be: such a read
@@ -67,10 +70,13 @@ extern char log_text[];
 #define CHECK(c, ...) do { if (!(c)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #c); \
 	fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
+struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER };
+
 void hakios_rpmh_lock(void) { rpmh_locks++; lock_at_return += in_return; }
 void hakios_rpmh_unlock(void) { CHECK(rpmh_locks > 0, "RPMh lock balanced"); rpmh_locks--; }
 void hakios_spmi_lock(void) { spmi_locks++; lock_at_return += in_return; }
 void hakios_spmi_unlock(void) { CHECK(spmi_locks > 0, "SPMI lock balanced"); spmi_locks--; }
+void loader_return(void) { return_calls++; }
 
 static void
 pmic_looked(struct spmi_peripheral *p __unused, uint8_t reg)
@@ -88,7 +94,12 @@ pmic_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 {
 	CHECK(pmic_reads == 0x7f, "all seven GPIO registers inspected before writes");
 	CHECK(in_return || spmi_locks == 1, "SPMI write serialized");
-	CHECK(reg == 0x44 || reg == 0x40 || reg == 0x46, "only GPIO output/mode/enable written: %#x", reg);
+	if (on_spmi_v8_bus1) {
+		CHECK(reg == 0x41 || reg == 0x42 || reg == 0x44 || reg == 0x40 || reg == 0x46,
+		    "only GPIO VIN/pull/output/mode/enable written: %#x", reg);
+	} else {
+		CHECK(reg == 0x44 || reg == 0x40 || reg == 0x46, "only GPIO output/mode/enable written: %#x", reg);
+	}
 	CHECK(reg != 0x44 || value == 0 || value == 0x80, "valid output source");
 	CHECK(power_steps == 7, "six supplies then RF clock before enable (%u)", power_steps);
 	p->reg[reg] = value;
@@ -109,7 +120,36 @@ peer(void)
 	static const uint8_t reset_evt[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 	static const uint8_t version[] = { 4, 0xff, 14, 0, 2, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
 	static const uint8_t complete[] = { 4, 0x0e, 16, 1, 0, 0xfc, 0, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
+	/* Ganges / WCN786x 21-byte CC GETVER: [7]=rtype(0x19), [8]=status(0), [9..20]=prod(0x21),patch(0x959e),rom(0x0200),soc(0x40200200) */
+	static const uint8_t ganges_complete[] = { 4, 0x0e, 18, 1, 0, 0xfc, 0, 0x19, 0x00, 0x21, 0x00, 0x00, 0x00, 0x9e, 0x95, 0x00, 0x02, 0x00, 0x02, 0x20, 0x40 };
 	bool loopback = (engine[0x22c / 4] & 1) != 0;
+	if (on_spmi_v8_bus1 && tx_size == 5 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x23) {
+		static const uint8_t bid_evt[] = { 4, 0x0e, 8, 1, 0, 0xfc, 0, 0x23, 0, 0x00, 0x33 };
+
+		memcpy(rx, bid_evt, sizeof(bid_evt));
+		rx_size = sizeof(bid_evt);
+		rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
+	if (on_spmi_v8_bus1 && tx_size == 9 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x28) {
+		static const uint8_t cfg_evt[] = { 4, 0x0e, 4, 1, 0, 0xfc, 0 };
+
+		memcpy(rx, cfg_evt, sizeof(cfg_evt));
+		rx_size = sizeof(cfg_evt);
+		rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
+	if (on_spmi_v8_bus1 && tx_size == 6 && tx[0] == 1 && tx[1] == 0x17 && tx[2] == 0xfc) {
+		static const uint8_t log_evt[] = { 4, 0x0e, 4, 1, 0x17, 0xfc, 0 };
+
+		memcpy(rx, log_evt, sizeof(log_evt));
+		rx_size = sizeof(log_evt);
+		rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
 	if (tx_size >= 6 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x1e) {
 		/* a segment of the firmware: kept as the file it is part of, answered when the file's mode or its end says */
 		unsigned length = tx[5];
@@ -134,6 +174,12 @@ peer(void)
 				memcpy(rx, yes, sizeof(yes));
 				rx_size = sizeof(yes);
 				answers_given++;
+			} else if (ganges_fw_test && segments_seen == 1) {
+				/* Exercise drain_unsolicited_rx() during BT_QCA_NO_EITHER streaming. */
+				static const uint8_t unsol[] = { 4, 0xff, 3, 0x00, 0x1e, 0x00 };
+
+				memcpy(rx, unsol, sizeof(unsol));
+				rx_size = sizeof(unsol);
 			}
 			rx_pos = 0;
 			segments_seen++;
@@ -177,7 +223,10 @@ peer(void)
 	CHECK(!(engine[0x258 / 4] & 1) && !engine[0xe18 / 4] && engine[0x810 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 3 &&
 	    engine[0x814 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 2 && !engine[0x80c / 4], "FIFO mode/watermarks");
 	for (unsigned i = 0; i < 4; i++) {
-		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (uint32_t)b->bluetooth.uart_function << 2, "board UART pin function");
+		static const uint32_t bus1_pulls[4] = { 0, 1, 3, 0 };
+		uint32_t expected_cfg = ((uint32_t)b->bluetooth.uart_function << 2) | (on_spmi_v8_bus1 ? bus1_pulls[i] : 0u);
+
+		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == expected_cfg, "board UART pin function/pull");
 	}
 	if (loopback) {
 		/* Internal engine loopback works even when the external controller is silent. */
@@ -188,7 +237,7 @@ peer(void)
 		engine[0x610 / 4] = stuck_tx ? 0 : 1;
 		return;
 	}
-	if (++tx_commands == loopbacks) {
+	if (!on_spmi_v8_bus1 && ++tx_commands == loopbacks) {
 		CHECK(tx_size == sizeof(reset_cmd) && !memcmp(tx, reset_cmd, sizeof(reset_cmd)), "exact H4 reset");
 		memcpy(rx, reset_evt, sizeof(reset_evt));
 		rx_size = sizeof(reset_evt);
@@ -199,9 +248,17 @@ peer(void)
 			rx[0] = 2;              /* (an ACL data packet's type where the reset's event was to come) */
 		}
 	} else {
+		if (on_spmi_v8_bus1) {
+			tx_commands++;
+		}
 		CHECK(tx_size == sizeof(ver_cmd) && !memcmp(tx, ver_cmd, sizeof(ver_cmd)), "exact H4 EDL_PATCH_GETVER");
-		rx_size = cc_version ? sizeof(complete) : sizeof(version);
-		memcpy(rx, cc_version ? complete : version, rx_size);
+		if (ganges_cc_version) {
+			rx_size = sizeof(ganges_complete);
+			memcpy(rx, ganges_complete, rx_size);
+		} else {
+			rx_size = cc_version ? sizeof(complete) : sizeof(version);
+			memcpy(rx, cc_version ? complete : version, rx_size);
+		}
 		if (short_version) {
 			rx_size = 7;
 			rx[2] = 4;
@@ -295,7 +352,7 @@ hakios_test_rd(vm_offset_t address)
 	if (address == b->bluetooth.wrapper + 4) {
 		return sw_low ? 0x20040000 : 0x20050000;
 	}
-	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
+	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x1f5000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
 		if (stuck_clock && reg == b->bluetooth.clocks[2]) {
 			return 1u << 31;
@@ -315,6 +372,12 @@ hakios_test_rd(vm_offset_t address)
 	if (address >= rsc.base && address < rsc.base + 0x2a0) {
 		return rsc_model_rd(address);
 	}
+	if (b->ipc.aoss && address >= b->ipc.aoss && address < b->ipc.aoss + 0x400) {
+		return aoss_mem[(address - b->ipc.aoss) / 4];
+	}
+	if (b->ipc.ipcc && address >= b->ipc.ipcc && address < b->ipc.ipcc + 0x1000) {
+		return 0;
+	}
 	return spmi_model_rd(address);
 }
 
@@ -324,7 +387,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	touches++;
 	if (address >= b->bluetooth.serial_engine && address < b->bluetooth.serial_engine + 0x4000) {
 		unsigned reg = (unsigned)(address - b->bluetooth.serial_engine);
-		static const unsigned allowed[] = { 0x20, 0x24, 0x28, 0x48, 0x4c, 0x7c, 0x22c, 0x254, 0x258,
+		static const unsigned allowed[] = { 0x20, 0x24, 0x28, 0x48, 0x4c, 0x7c, 0x22c, 0x240, 0x254, 0x258,
 		    0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270, 0x280, 0x284, 0x288, 0x28c, 0x294,
 		    0x2a4, 0x2a8, 0x2ac, 0x600, 0x604, 0x614, 0x618, 0x630, 0x634, 0x644, 0x648,
 		    0x700, 0x80c, 0x810, 0x814, 0xc44, 0xd44, 0xe18, 0xe1c, 0xe30 };
@@ -349,10 +412,22 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			fifo_words = 0;
 		} else if (reg == 0x630) {
 			CHECK(value == 1u << 27, "UART RX opcode");
+			CHECK(!(engine[0x40 / 4] & 0x1000), "UART RX started only while S_GENI_CMD_ACTIVE is clear");
+			if (on_spmi_v8_bus1) {
+				engine[0x40 / 4] |= 0x1000;
+			}
 			read_starts++;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
+			rx_aborts += value == 1u << 1;
+			if (value == (1u << 2) && !s_cancel_stuck) {
+				engine[0x640 / 4] |= 1u << 4;
+				engine[0x40 / 4] &= ~0x1000u;
+			} else if (value == (1u << 1)) {
+				engine[0x640 / 4] |= 1u << 5;
+				engine[0x40 / 4] &= ~0x1000u;
+			}
 			engine[reg / 4] = value;
 		} else if (reg == 0x700) {
 			CHECK(fifo_words < 16, "a word written to a full TX FIFO");
@@ -371,7 +446,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		}
 		return;
 	}
-	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
+	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x1f5000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
 		if (reg == b->bluetooth.vote_register || (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16)) {
 			clocks[reg / 4] = reg == b->bluetooth.clock_source && !rcg_stuck ? value & ~1u : value;
@@ -412,6 +487,30 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			}
 		}
 		rsc_model_wr(address, value);
+		return;
+	}
+	if (b->ipc.aoss && address >= b->ipc.aoss && address < b->ipc.aoss + 0x400) {
+		aoss_mem[(address - b->ipc.aoss) / 4] = value;
+		return;
+	}
+	if (b->ipc.ipcc && address >= b->ipc.ipcc && address < b->ipc.ipcc + 0x1000) {
+		if (address - b->ipc.ipcc == 0x0c && value == 0) {
+			/* AOP doorbell: advance QMP open handshake or consume outbound message */
+			if (aoss_mem[0x24 / 4] == 0x0000ffffu && aoss_mem[0x28 / 4] != 0x0000ffffu) {
+				aoss_mem[0x28 / 4] = 0x0000ffffu;
+			} else if (aoss_mem[0x2c / 4] == 0x0000ffffu && aoss_mem[0x14 / 4] != 0x0000ffffu) {
+				aoss_mem[0x14 / 4] = 0x0000ffffu;
+			} else if (aoss_mem[0x18 / 4] == 0x0000ffffu && aoss_mem[0x30 / 4] != 0x0000ffffu) {
+				aoss_mem[0x30 / 4] = 0x0000ffffu;
+			} else if (aoss_mem[0x40 / 4] == 64u) {
+				if (qmp_msgs_seen < 4) {
+					memcpy(qmp_msgs[qmp_msgs_seen], &aoss_mem[0x44 / 4], 64);
+					qmp_msgs[qmp_msgs_seen][63] = '\0';
+				}
+				qmp_msgs_seen++;
+				aoss_mem[0x40 / 4] = 0;
+			}
+		}
 		return;
 	}
 	spmi_model_wr(address, value);
@@ -475,6 +574,35 @@ setup(void)
 		}
 		CHECK(copy.spmi.bus == 1 && copy.spmi.channels, "the arbiter of the phone with two buses");
 		found = b = &copy;
+	} else if (on_spmi_v8_bus1) {
+		/* Xiaomi 17 (pudding / SM8850) shape: SPMI v8 dual-bus (bus 1 cnfg1), GCC offsets > 0x60000, DFS active */
+		static struct hakios_board copy;
+
+		copy = *b;
+		copy.spmi.core = 0x0c400000;
+		copy.spmi.channel_map = 0x0c403000;
+		copy.spmi.cnfg = 0x0c42a000;
+		copy.spmi.cnfg1 = 0x0c43b000;
+		copy.spmi.observer = 0x0c4c0000;
+		copy.spmi.channels = 0x0c900000;
+		copy.spmi.ee = 0;
+		copy.spmi.bus = 0;
+		copy.bluetooth.enable_spmi_bus = 1;
+		copy.bluetooth.enable_ppid = 0x98c;
+		copy.bluetooth.clocks[0] = 0x233f0;
+		copy.bluetooth.clocks[1] = 0x233f4;
+		copy.bluetooth.clocks[2] = 0xa8630;
+		copy.bluetooth.clock_source = 0xa8640;
+		copy.bluetooth.vote_register = 0x52018;
+		copy.ipc.aoss = 0x0c300000;
+		copy.ipc.ipcc = 0x01106000;
+		found = b = &copy;
+		memset(aoss_mem, 0, sizeof(aoss_mem));
+		aoss_mem[0x00 / 4] = 0x4d41494cu;               /* QMP_MAGIC_VALUE */
+		aoss_mem[0x04 / 4] = 1u;                        /* QMP_VERSION */
+		aoss_mem[0x0c / 4] = 0x0000ffffu;               /* QMP_THEIR_LINK */
+		aoss_mem[0x34 / 4] = 0x80u;                     /* QMP_OUR_BOX_SIZE */
+		aoss_mem[0x38 / 4] = 0x40u;                     /* QMP_OUR_BOX */
 	}
 	spmi.core = b->spmi.core;
 	spmi.cnfg = b->spmi.cnfg;
@@ -485,8 +613,25 @@ setup(void)
 	en.reg[5] = 0x10;
 	en.looked_at = pmic_looked;
 	en.written = pmic_written;
-	spmi_channel(3, &en, 3);          /* another system's alias first */
-	spmi_channel(7, &en, spmi.ee);
+	if (on_spmi_v8_bus1) {
+		spmi.version = 0x80000000;
+		spmi.channel_map = b->spmi.channel_map;
+		spmi.cnfg1 = b->spmi.cnfg1;
+		spmi.observer = b->spmi.observer;
+		spmi.bus_channels[0] = 24;
+		spmi.bus_channels[1] = 24;
+		en.bus = 1;
+		namesake = en;
+		namesake.bus = 0;
+		namesake.looked_at = namesake_looked;
+		namesake.written = NULL;
+		spmi_channel(5, &namesake, spmi.ee);            /* decoy on bus 0 */
+		spmi_channel(24 + 3, &en, 3);                   /* other EE alias on bus 1 */
+		spmi_channel(24 + 5, &en, spmi.ee);             /* real bt_en on bus 1 */
+	} else {
+		spmi_channel(3, &en, 3);                        /* another system's alias first */
+		spmi_channel(7, &en, spmi.ee);
+	}
 	if (on_second_bus) {
 		/* 24 channels of the first bus before the second's 40: the arbiter's channels 3 and 7 are the first
 		 * bus's, of a GPIO at the same address, the second of them this system's to write as well */
@@ -508,6 +653,19 @@ setup(void)
 	engine[0xe24 / 4] = (32u << 24) | (16u << 16);
 	engine[0xe28 / 4] = (32u << 24) | (16u << 16);
 	clocks[b->bluetooth.vote_register / 4] = (1u << b->bluetooth.votes[0]) | (1u << 30);
+	if (on_spmi_v8_bus1) {
+		/* Program QUPv3 DFS table at 0xa8640: level 0 = 19.2 MHz XO, level 1 = 14.7456 MHz, level 2 = 7.3728 MHz */
+		unsigned cmd = b->bluetooth.clock_source / 4;
+
+		clocks[cmd + 0x14 / 4] = 1u;                                    /* SE_CMD_DFSR: DFS_EN */
+		clocks[cmd + 0x1c / 4 + 0] = 1u;                                /* DFS[0]: XO 19.2 MHz */
+		clocks[cmd + 0x1c / 4 + 1] = 1u | (6u << 8) | (2u << 12);       /* DFS[1]: 300M * 768 / 15625 = 14.7456 MHz */
+		clocks[cmd + 0x3c / 4 + 1] = 768u;
+		clocks[cmd + 0x5c / 4 + 1] = (~(15625u - 768u)) & 0xffffu;
+		clocks[cmd + 0x1c / 4 + 2] = 1u | (6u << 8) | (2u << 12);       /* DFS[2]: 300M * 384 / 15625 = 7.3728 MHz */
+		clocks[cmd + 0x3c / 4 + 2] = 384u;
+		clocks[cmd + 0x5c / 4 + 2] = (~(15625u - 384u)) & 0xffffu;
+	}
 	empty();
 	struct resource list[7];
 	for (unsigned i = 0; i < 7; i++) {
@@ -558,17 +716,24 @@ packing_and_clock(void)
 {
 	uint32_t cfg[2] = { 0, 0 };
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
-	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
+	 * start index [9:5] (0, 8, 16, 24 for msb_to_lsb=false), direction [4] (0=LSB->MSB), length-1 [3:1], stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((7 + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
 	    engine[0x284 / 4] == cfg[0] && engine[0x288 / 4] == cfg[1], "LSB-first 8-bit packing");
 	unsigned cmd = b->bluetooth.clock_source / 4;
-	CHECK(clocks[cmd + 1] == (1 | 6 << 8 | 2 << 12), "RCG parent/HID/MND");
-	CHECK(clocks[cmd + 2] == 384 && clocks[cmd + 3] == ((~(15625u - 384)) & 0xffff) &&
-	    clocks[cmd + 4] == ((~15625u) & 0xffff), "16-bit M/N/D");
+	if (on_spmi_v8_bus1) {
+		CHECK(!clocks[cmd + 1] && !clocks[cmd + 2] && !clocks[cmd + 3] && !clocks[cmd + 4],
+		    "DFS active: manual RCG registers left untouched");
+		CHECK(engine[0x7c / 4] == 2u, "GENI_CLK_SEL selected DFS level 2 (7.3728 MHz): got %u", engine[0x7c / 4]);
+	} else {
+		CHECK(clocks[cmd + 1] == (1 | 6 << 8 | 2 << 12), "RCG parent/HID/MND");
+		CHECK(clocks[cmd + 2] == 384 && clocks[cmd + 3] == ((~(15625u - 384)) & 0xffff) &&
+		    clocks[cmd + 4] == ((~15625u) & 0xffff), "16-bit M/N/D");
+		CHECK(engine[0x7c / 4] == 0u, "non-DFS GENI_CLK_SEL is 0");
+	}
 	CHECK(engine[0x48 / 4] == 0x41u && engine[0x4c / 4] == engine[0x48 / 4], "first configuration uses 16x sampling regardless of wrapper version");
 }
 
@@ -580,14 +745,30 @@ firmware_checks(const char *scenario)
 		CHECK(segments_seen == 0 && logged("no firmware downloaded (bt_fw=0)") && handed != NULL, "the ROM, as asked: %s", log_text);
 		return;
 	}
+	if (!strcmp(scenario, "firmware_nvm_sanitize")) {
+		CHECK(fw[0].got == fw[0].size && memcmp(fw[0].came, fw[0].file, fw[0].size) == 0, "rampatch sent intact");
+		CHECK(fw[1].got == fw[1].size, "sanitized NVM sent whole (%u of %u)", fw[1].got, fw[1].size);
+		/* Original read-only file untouched; transmitted copy has Tag 17 IBS/baud and Tag 27 sleep cleared. */
+		CHECK(fw[1].file[8 + 18 + 12] == 0x95 && fw[1].file[8 + 18 + 13] == 0x11, "read-only NVM image unmodified");
+		CHECK(fw[1].came[8 + 18 + 12] == 0x15 && fw[1].came[8 + 18 + 13] == 0x00 && fw[1].came[8 + 18 + 14] == 0x22,
+		    "transmitted Tag 17 sanitized (%#x %#x %#x)",
+		    fw[1].came[8 + 18 + 12], fw[1].came[8 + 18 + 13], fw[1].came[8 + 18 + 14]);
+		CHECK(fw[1].came[8 + 18 + 18 + 12] == 0x00 && fw[1].came[8 + 18 + 18 + 13] == 0x01,
+		    "transmitted Tag 27 sanitized (%#x %#x)",
+		    fw[1].came[8 + 18 + 18 + 12], fw[1].came[8 + 18 + 18 + 13]);
+		CHECK(logged("sanitized 2 NVM tag(s) for 115200 baud"), "sanitization logged: %s", log_text);
+		CHECK(handed != NULL && tx_commands == 2, "handed to Darwin after sanitized NVM");
+		return;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		CHECK(fw[i].got == fw[i].size && memcmp(fw[i].came, fw[i].file, fw[i].size) == 0, "%s whole, in order (%u of %u bytes)",
 		    fw[i].name, fw[i].got, fw[i].size);
 	}
 	CHECK(segments_seen == 5 + 3, "five segments of the patch, three of the configuration (%u)", segments_seen);
-	/* the TLV patch says its controller answers only its last segment (mode 3); an ELF one is answered for each */
+	/* Both TLV mode-3 and ELF patches use BT_QCA_NO_EITHER (only the last segment is answered); NVM answers all 3. */
 	CHECK(answers_given == (fw[0].mode == 3 ? 1u : 5u) + 3, "%u answers", answers_given);
-	CHECK(logged(fw[0].mode == 3 ? "a TLV patch, 1000 bytes in 5 segments (download mode 3" : "an ELF patch, 1000 bytes in 5 segments"),
+	CHECK(logged(!strcmp(scenario, "firmware_elf") ? "an ELF patch, 1000 bytes in 5 segments (download mode 3" :
+	    "a TLV patch, 1000 bytes in 5 segments (download mode 3"),
 	    "what was sent, said: %s", log_text);
 	CHECK(logged("/fw-bt/msnv11.bin taken") && logged("identification complete; the firmware taken"), "then the reset: %s", log_text);
 	{
@@ -682,12 +863,12 @@ int
 main(int argc, char **argv)
 {
 	static const char *const scenarios[] = { "off", "zero", "no_feature", "invalid_mode", "look", "wrong_protocol", "unsupported_arbiter", "full",
-	    "silent", "quiesce", "clock_timeout", "rcg_timeout", "tx_timeout", "bad_reset", "short_version", "cc_version", "rx_error", "coalesced", "old_wrapper",
+	    "silent", "quiesce", "clock_timeout", "rcg_timeout", "tx_timeout", "bad_reset", "short_version", "cc_version", "ganges_cc_version", "rx_error", "coalesced", "old_wrapper",
 	    "loopback_garbled", "not_vrm", "missing_resource", "enable_not_ours", "enable_not_gpio", "mv_gpio", "tx_fifo_busy",
-	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
+	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_nvm_sanitize", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "spmi_v8_bus1_dfs", "spmi_v8_bus1_rx_abort", "spmi_v8_bus1_fw" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -724,8 +905,13 @@ main(int argc, char **argv)
 		odd_name = "nothing.lvl";       /* (the RF clock's name nowhere in the database) */
 	}
 	on_second_bus = !strcmp(scenario, "second_bus");
+	s_cancel_stuck = !strcmp(scenario, "spmi_v8_bus1_rx_abort");
+	ganges_fw_test = !strcmp(scenario, "spmi_v8_bus1_fw");
+	on_spmi_v8_bus1 = !strcmp(scenario, "spmi_v8_bus1_dfs") || s_cancel_stuck || ganges_fw_test;
+	ganges_cc_version = !strcmp(scenario, "ganges_cc_version") || on_spmi_v8_bus1;
+	nvm_sanitize_test = !strcmp(scenario, "firmware_nvm_sanitize");
 	setup();
-	boot_args = "bt=1";
+	boot_args = ganges_fw_test ? "bt=2" : on_spmi_v8_bus1 ? "bt=1 bt_return=1" : "bt=1";
 	if (!strcmp(scenario, "enable_not_ours")) {
 		spmi.map[7] = 0;                /* (only another system's alias of the enable GPIO is left) */
 	} else if (!strcmp(scenario, "enable_not_gpio")) {
@@ -779,6 +965,13 @@ main(int argc, char **argv)
 		clocks_off_until_voted = !strcmp(scenario, "clocks_off") || !strcmp(scenario, "look_clocks_off");
 		if (!strcmp(scenario, "darwins") || !strcmp(scenario, "not_darwins")) { boot_args = "bt=2 bt_fw=0"; }
 		firmware_files();
+		if (ganges_fw_test) {
+			/* Signed ELF sibling (.mbn) + board-ID-matched NVM (.b33) chosen automatically over .tlv/.bin. */
+			fw[0].name = "msbtfw11.mbn";
+			memcpy(fw[0].file, "\x7f" "ELF\x01\x01\x01", 7);
+			fw[0].mode = BT_QCA_NO_EITHER;
+			fw[1].name = "msnv11.b33";
+		}
 		if (!strncmp(scenario, "firmware", 8)) {
 			boot_args = !strcmp(scenario, "firmware_rom") ? "bt=2 bt_fw=0" : "bt=2";
 			refuse_segment = !strcmp(scenario, "firmware_refused") ? 4 : -1;   /* (the patch's last: always answered) */
@@ -788,14 +981,33 @@ main(int argc, char **argv)
 				fw[0].file[0] = 9;              /* (a type of TLV file there is not) */
 			}
 			if (!strcmp(scenario, "firmware_elf")) {
-				/* an ELF patch (.mbn): sent as it is, every segment answered */
+				/* an ELF patch (.mbn): sent with BT_QCA_NO_EITHER (only last segment answered) */
 				memcpy(fw[0].file, "\x7f" "ELF\x02\x01\x01", 7);
-				fw[0].mode = 0;
+				fw[0].mode = BT_QCA_NO_EITHER;
+			}
+			if (nvm_sanitize_test) {
+				/* Multi-set type-4 NVM wrapping type-2 with Tag 2 (BDADDR), Tag 17 (IBS+3.2M), Tag 27 (sleep). */
+				static const uint8_t t2[] = { 2, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xad, 0x5a, 1, 0, 0x55, 0x78 };
+				static const uint8_t t17[] = { 17, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x95, 0x11, 0x22, 0, 0x2e, 0 };
+				static const uint8_t t27[] = { 27, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01, 0x0a, 0x28 };
+				uint32_t inner_len = sizeof(t2) + sizeof(t17) + sizeof(t27);
+				uint32_t outer_len = 4 + inner_len;
+
+				memset(fw[1].file, 0, sizeof(fw[1].file));
+				fw[1].file[0] = 4;
+				fw[1].file[1] = (uint8_t)outer_len;
+				fw[1].file[4] = 2;
+				fw[1].file[5] = (uint8_t)inner_len;
+				memcpy(fw[1].file + 8, t2, sizeof(t2));
+				memcpy(fw[1].file + 8 + sizeof(t2), t17, sizeof(t17));
+				memcpy(fw[1].file + 8 + sizeof(t2) + sizeof(t17), t27, sizeof(t27));
+				fw[1].size = 4 + outer_len;
+				fw[1].type = 4;
 			}
 		}
 		if (!strcmp(scenario, "not_darwins")) { start_error = ENXIO; }
 		run();
-		if (wrong_protocol || spmi.version == 0x80000000 || !strcmp(scenario, "look") || !strcmp(scenario, "look_clocks_off") ||
+		if (wrong_protocol || !strcmp(scenario, "unsupported_arbiter") || !strcmp(scenario, "look") || !strcmp(scenario, "look_clocks_off") ||
 		    refused != NULL) {
 			CHECK(!en.writes && !rsc.writes && !model.writes && !tx_commands, "inspection/refusal performs no hardware changes");
 			if (clocks_off_until_voted) {
@@ -845,9 +1057,16 @@ main(int argc, char **argv)
 				CHECK(logged("version response too short (7 bytes)"), "how short, said: %s", log_text);
 			}
 		} else {
-			CHECK(logged("product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344"), "decoded version: %s", log_text);
-			CHECK(logged("identification complete") && tx_commands == 2, "both commands completed");
-			CHECK(!strncmp(scenario, "firmware", 8) || segments_seen == 0, "no firmware sent but at bt=2 (%u segments)", segments_seen);
+			if (ganges_cc_version) {
+				CHECK(logged("product id 0x21, patch version 0x959e, ROM version 0x200, SoC id 0x40200200 (rom_ver 20)"),
+				    "decoded 21-byte Ganges CC version: %s", log_text);
+			} else {
+				CHECK(logged("product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344"), "decoded version: %s", log_text);
+			}
+			CHECK(logged("identification complete") && tx_commands == (on_spmi_v8_bus1 ? 1u : 2u),
+			    "commands completed (%u)", tx_commands);
+			CHECK(!strncmp(scenario, "firmware", 8) || ganges_fw_test || segments_seen == 0,
+			    "no firmware sent but at bt=2 (%u segments)", segments_seen);
 			CHECK(!other_first || !logged("too short"), "another command's answer passed over, not taken for the version's: %s", log_text);
 			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
 			if (garbled) {
@@ -865,8 +1084,27 @@ main(int argc, char **argv)
 			CHECK(en.reg[0x44] == 0x80, "enable high until quiesce");
 			CHECK(en.reg[0x40] == 1 && en.reg[0x46] == 0x80, "the enable GPIO a digital output, and enabled: mode %#x, enable %#x",
 			    en.reg[0x40], en.reg[0x46]);
-			CHECK(en.writes == 4 && spmi.writes == 4, "the four writes of the power-up, all to the enable GPIO: %u of %u", en.writes,
-			    spmi.writes);
+			if (on_spmi_v8_bus1) {
+				CHECK(en.reg[0x41] == 1 && en.reg[0x42] == 5, "bus-1 bt_en VIN_1 and bias-disable set (%#x %#x)",
+				    en.reg[0x41], en.reg[0x42]);
+				CHECK(en.writes == 6 && spmi.writes == 6, "six writes on bus-1 power-up: %u of %u", en.writes, spmi.writes);
+				CHECK(return_calls == (ganges_fw_test ? 0u : 1u), "bt_return=1 called loader_return() once (%u)", return_calls);
+				if (ganges_fw_test) {
+					CHECK(logged("controller board_id 0x33") && logged("/fw-bt/msbtfw11.mbn taken") &&
+					    logged("/fw-bt/msnv11.b33 taken") && handed != NULL,
+					    "ganges ELF .mbn + .b33 NVM firmware flow: %s", log_text);
+				}
+				CHECK(qmp_msgs_seen == 4 && logged("AOP QMP wlan_pdc init: 4/4 messages taken"),
+				    "sent 4 AOP QMP S2J1 messages (%u): %s", qmp_msgs_seen, log_text);
+				CHECK(!strcmp(qmp_msgs[0], "{class: wlan_pdc, ss: rf, res: S2J1.m, enable: 1}") &&
+				    !strcmp(qmp_msgs[3], "{class: wlan_pdc, ss: rf, res: S2J1.v, dwnval: 876}"),
+				    "exact S2J1 QMP payloads (%s | %s)", qmp_msgs[0], qmp_msgs[3]);
+				CHECK(!s_cancel_stuck || rx_aborts >= 1, "stuck S_CMD_CANCEL fell back to S_CMD_ABORT (%u)", rx_aborts);
+				CHECK(engine[0x240 / 4] == 0x431c, "SE_UART_IO_MACRO_CTRL set to 0x431c (%#x)", engine[0x240 / 4]);
+			} else {
+				CHECK(en.writes == 4 && spmi.writes == 4, "the four writes of the power-up, all to the enable GPIO: %u of %u", en.writes,
+				    spmi.writes);
+			}
 			packing_and_clock();
 			unsigned count = rpmh_count;
 			quiesce();
@@ -882,10 +1120,12 @@ main(int argc, char **argv)
 		CHECK(logged("the serial engine's clocks are off") && logged("GENI_FW_REVISION_RO 0x200"), "looked at once voted: %s",
 		    log_text);
 	}
-	if (on_second_bus) {
+	if (on_second_bus || on_spmi_v8_bus1) {
+		unsigned expected_writes = on_spmi_v8_bus1 ? 7u : 5u;
+
 		/* the controller answered (above), so the GPIO the driver inspected and drove is the second bus's; the first
 		 * bus's, through the arbiter's channels of the same numbers, was never asked and is as it was */
-		CHECK(logged("identification complete") && pmic_reads == 0x7f && en.writes == 5 && spmi.writes == 5,
+		CHECK(logged("identification complete") && pmic_reads == 0x7f && en.writes == expected_writes && spmi.writes == expected_writes,
 		    "inspected and driven on the second bus: reads %#x, %u of %u writes", pmic_reads, en.writes, spmi.writes);
 		CHECK(!namesake.writes && !namesake_reads && !namesake.reg[0x40] && !namesake.reg[0x44] && !namesake.reg[0x46],
 		    "the first bus's GPIO neither read nor written (%u, %u)", namesake_reads, namesake.writes);

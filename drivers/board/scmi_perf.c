@@ -1,20 +1,21 @@
 /*
- * SM8845 CPU performance over SCMI.
- * Transport adapted from hakios-sm8845 (805567b), macan power driver.
- * The firmware owns the clocks and its own (LMh) limits; it clamps every level asked for to them.
+ * SM8845 / SM8850 CPU performance over SCMI.
+ * Transport adapted from hakios-sm8845 (805567b), macan power driver; dynamic governor & TSENS v2
+ * thermal protection modeled on proven Xiaomi 17 SM8850 measurements (pandora_cpu.c).
  *
  *   scmi_perf=1   the levels and limits are logged, nothing changed (thermal=2 is given no domain)
- *   scmi_perf=2   each domain is also asked for its highest level (the UI is drawn by the CPUs);
- *                 the level it was found at stays the floor that thermal=2 holds it back to
- *
- * Each domain's attributes (PERFORMANCE_DOMAIN_ATTRIBUTES) are logged: whether this agent may set its
- * level and its limits, whether it has fast channels, its sustained frequency.
+ *   scmi_perf=2   each domain is pinned to its highest level
+ *   scmi_perf=3   dynamic 16 ms schedutil-like governor over SCMI Fast Channels + SM8850 TSENS v2
+ *                 die-temperature throttling (caps overdrive, drops idle cores to 384/768 MHz,
+ *                 and smoothly caps frequencies when die temperature exceeds 78 C)
  *
  * board/thermal.c uses hakios_scmi_perf_domain() and hakios_scmi_perf_set() when the SoC has no EPSS.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
@@ -23,6 +24,9 @@
 #include "board.h"
 #include "log.h"
 #include <sys/systm.h>
+
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 
 #define SCMI_SHMEM_SIZE 0x80UL
 #define SCMI_MAILBOX_SIZE 0x1000UL
@@ -52,8 +56,433 @@ static struct {
 	uint32_t    db_set;
 	uint32_t    db_preserve;
 } scmi_fc_set[SCMI_DOMAINS_MAX];
+static volatile bool scmi_leaving;
+static bool scmi_gov_active;
 static LCK_GRP_DECLARE(scmi_lock_group, "hakios-scmi-perf");
 static LCK_MTX_DECLARE(scmi_lock, &scmi_lock_group);   /* one message on the channel at a time */
+static int scmi_query(uint32_t message, const uint32_t *in, unsigned nin, uint32_t *out, unsigned nout, unsigned *nanswer);
+
+/* ---- SM8850 (pudding) frequency tables & TSENS v2 thermal monitors (scmi_perf=3) --------------- */
+
+static const uint32_t sm8850_khz0[28] = {
+	384000, 537600, 691200, 787200, 883200, 998400, 1113600, 1228800, 1324800, 1440000,
+	1555200, 1670400, 1785600, 1900800, 1996800, 2112000, 2227200, 2361600, 2496000, 2611200,
+	2745600, 2899200, 3033600, 3187200, 3302400, 3398400, 3513600, 3628800,
+};
+static const uint32_t sm8850_khz1[27] = {
+	768000, 883200, 1017600, 1132800, 1267200, 1382400, 1497600, 1632000, 1747200, 1862400,
+	1977600, 2112000, 2227200, 2438400, 2668800, 2880000, 3129600, 3398400, 3648000, 3763200,
+	3859200, 3974400, 4070400, 4185600, 4262400, 4339200, 4396800,
+};
+
+static const struct {
+	uint64_t    tm_phys;
+	uint32_t    first;
+	uint32_t    count;
+	const char *name;
+} sm8850_tsens[4] = {
+	{ 0x0c22a000ull, 0,  12, "little" },
+	{ 0x0c22c000ull, 0,  4,  "big" },
+	{ 0x0c22e000ull, 0,  11, "gpu" },
+	{ 0x0c22e000ull, 11, 1,  "ddr" },
+};
+static vm_offset_t sm8850_tsens_va[4];
+
+#define SCMI_GOV_MS             16u     /* 16 ms load sampling window */
+#define SCMI_T_STEP_START       600     /* 60.0 C: smoothly step down max level */
+#define SCMI_T_STEP_CLEAR       550     /* 55.0 C: recover max level */
+#define SCMI_T_HEAVY            680     /* 68.0 C: cool clamp (1.56 GHz / 1.38 GHz) */
+#define SCMI_T_EMERG            780     /* 78.0 C: strong clamp + shed hot non-0 cores */
+#define SCMI_T_EMERG_CLEAR      700     /* 70.0 C: restore shed cores */
+
+/* ---- SM8850 PSCI Core Retention (CPU_SUSPEND 0x4, modeled on pandora_cpu_idle.c) ------------ */
+
+#define HAKIOS_PSCI_STATE_RET   0x4u
+static uint64_t psci_ret_res[2];        /* min-residency in mach time: [0] little, [1] big */
+static volatile int psci_idle_mode;     /* 0 = WFI only, 1 = PSCI core retention */
+static uint64_t psci_ret_cnt[8], psci_wfi_cnt[8], psci_fail_cnt[8];
+static volatile int32_t psci_last_err;
+
+static int32_t
+psci_smc_call(uint64_t fn, uint64_t arg1)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = arg1;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+
+	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+	    "x14", "x15", "x16", "x17", "cc", "memory");
+	return (int32_t)x0;
+}
+
+void hakios_psci_idle_wfi(unsigned cpu, uint64_t pop);
+void
+hakios_psci_idle_wfi(unsigned cpu, uint64_t pop)
+{
+	if (cpu < 8u && __atomic_load_n(&psci_idle_mode, __ATOMIC_ACQUIRE) == 1) {
+		uint64_t now = mach_absolute_time();
+		unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xffu) != 0 ? 1u : 0u;
+
+		if (pop > now && pop - now >= psci_ret_res[big]) {
+			int32_t r = psci_smc_call(0xC4000001ULL, HAKIOS_PSCI_STATE_RET);
+
+			if (r == 0) {
+				psci_ret_cnt[cpu]++;
+				return;
+			}
+			psci_last_err = r;
+			if (++psci_fail_cnt[cpu] >= 8) {
+				__atomic_store_n(&psci_idle_mode, 0, __ATOMIC_RELAXED);
+			}
+		}
+	}
+	if (cpu < 8u) {
+		psci_wfi_cnt[cpu]++;
+	}
+	__builtin_arm_wfi();
+}
+
+static void
+psci_idle_enable(void)
+{
+	uint32_t want = 1;
+	uint32_t ver = (uint32_t)psci_smc_call(0x84000000ULL, 0);
+	int32_t feat = psci_smc_call(0x8400000AULL, 0xC4000001ULL);
+
+	(void)PE_parse_boot_argn("psci_idle", &want, sizeof(want));
+	nanoseconds_to_absolutetime(560000ull, &psci_ret_res[0]);
+	nanoseconds_to_absolutetime(686000ull, &psci_ret_res[1]);
+	if (want != 0 && feat >= 0) {
+		__atomic_store_n(&psci_idle_mode, 1, __ATOMIC_RELEASE);
+	}
+	hakios_say("scmi-perf: PSCI %u.%u CPU_SUSPEND feat=%#x -> core retention %s (state %#x)\n",
+	    ver >> 16, ver & 0xffffu, (uint32_t)feat,
+	    psci_idle_mode ? "ON" : "off (WFI only)", HAKIOS_PSCI_STATE_RET);
+}
+
+static int32_t
+tsens_max_of(uint32_t grp, uint32_t first, uint32_t count)
+{
+	int32_t best = INT32_MIN;
+
+	if (grp >= 4 || sm8850_tsens_va[grp] == 0) {
+		return best;
+	}
+	for (uint32_t s = first; s < first + count; s++) {
+		uint32_t v = *(volatile uint32_t *)(sm8850_tsens_va[grp] + 0xa0u + s * 4u);
+
+		if ((v & (1u << 21)) == 0) {
+			continue;
+		}
+		int32_t t = (int32_t)(v << 20) >> 20;
+
+		if (t > best) {
+			best = t;
+		}
+	}
+	return best;
+}
+
+static bool
+scmi_probe_fc(uint32_t domain)
+{
+	uint32_t fc_in[2] = { domain, SCMI_PERF_LEVEL_SET }, fc_out[12] = { 0 };
+	unsigned words = 0;
+	int fc_st;
+
+	if (domain >= SCMI_DOMAINS_MAX) {
+		return false;
+	}
+	if (scmi_fc_set[domain].valid) {
+		return true;
+	}
+	lck_mtx_lock(&scmi_lock);
+	fc_st = scmi_query(SCMI_PERF_DESCRIBE_FC, fc_in, 2, fc_out, 12, &words);
+	lck_mtx_unlock(&scmi_lock);
+	if (fc_st != 0 || words < 5) {
+		return false;
+	}
+	uint64_t fc_addr = (uint64_t)fc_out[2] | ((uint64_t)fc_out[3] << 32);
+	uint64_t db_addr = words >= 7 ? ((uint64_t)fc_out[5] | ((uint64_t)fc_out[6] << 32)) : 0;
+	uint32_t db_set = words >= 8 ? fc_out[7] : 0;
+	uint32_t db_pres = words >= 10 ? fc_out[9] : 0;
+	bool has_db = (fc_out[0] & 1u) != 0 && db_addr != 0;
+
+	hakios_say("scmi-perf: domain %u fastchannel SET: attr %#x addr %#llx db %#llx set %#x pres %#x\n",
+	    domain, fc_out[0], fc_addr, db_addr, db_set, db_pres);
+	if (fc_addr == 0 || fc_out[4] != 4) {
+		return false;
+	}
+	vm_offset_t reg = ml_io_map(fc_addr, 4);
+	vm_offset_t db_reg = has_db ? ml_io_map(db_addr, 4) : 0;
+
+	if (reg == 0 || (has_db && db_reg == 0)) {
+		return false;
+	}
+	scmi_fc_set[domain].valid = true;
+	scmi_fc_set[domain].reg = reg;
+	scmi_fc_set[domain].has_db = has_db;
+	scmi_fc_set[domain].db_reg = db_reg;
+	scmi_fc_set[domain].db_set = db_set;
+	scmi_fc_set[domain].db_preserve = db_pres;
+	return true;
+}
+
+static void
+scmi_fc_write(uint32_t domain, uint32_t level)
+{
+	*(volatile uint32_t *)scmi_fc_set[domain].reg = level;
+	hakios_barrier();
+	if (scmi_fc_set[domain].has_db) {
+		uint32_t v = *(volatile uint32_t *)scmi_fc_set[domain].db_reg;
+
+		*(volatile uint32_t *)scmi_fc_set[domain].db_reg =
+		    (v & scmi_fc_set[domain].db_preserve) | scmi_fc_set[domain].db_set;
+		hakios_barrier();
+	}
+}
+
+static int
+scmi_set_any(uint32_t domain, uint32_t level)
+{
+	if (domain >= scmi_domains) {
+		return -1;
+	}
+	if (scmi_fc_set[domain].valid) {
+		scmi_fc_write(domain, level);
+		scmi_now[domain] = level;
+		return 0;
+	}
+	uint32_t in[2] = { domain, level };
+	unsigned words = 0;
+	int status;
+
+	lck_mtx_lock(&scmi_lock);
+	status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
+	if (status == 0) {
+		scmi_now[domain] = level;
+	}
+	lck_mtx_unlock(&scmi_lock);
+	return status;
+}
+
+static void
+scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
+{
+	const ml_topology_info_t *topo = ml_get_topology_info();
+	uint32_t ncpus = topo != NULL ? MIN(topo->num_cpus, 8u) : 8u;
+	uint64_t idle_prev[8] = { 0 }, stamp, last_log, log_interval;
+	uint32_t dom_first[2] = { 0, 6 }, dom_cnt[2] = { 6, 2 };
+	const uint32_t *dom_khz[2] = { sm8850_khz0, sm8850_khz1 };
+	uint32_t dom_n[2] = { 28, 27 };
+	uint32_t dom_active_floor[2] = { 5, 3 }; /* 998 MHz / 1.13 GHz active floor, drops to 0 when quiet */
+	uint32_t dom_default_cap[2] = { 20, 14 }; /* 2.75 GHz / 2.67 GHz cool ceiling (override via scmi_cap0=/scmi_cap1=) */
+	uint32_t dom_top[2], dom_lvl[2], dom_tcap[2] = { UINT32_MAX, UINT32_MAX };
+	uint32_t dom_quiet[2] = { 0, 0 }, dom_down[2] = { 0, 0 }, dom_want_down[2] = { 0, 0 };
+	uint32_t dom_changes[2] = { 0, 0 };
+	uint64_t dom_busy_sum[2] = { 0, 0 }, dom_khz_sum[2] = { 0, 0 }, dom_wins[2] = { 0, 0 };
+	uint64_t cpu_busy_sum[8] = { 0 }, cpu_wins = 0, last_ret_total = 0, last_wfi_total = 0;
+	uint32_t shed_mask = 0;
+
+	(void)PE_parse_boot_argn("scmi_cap0", &dom_default_cap[0], sizeof(dom_default_cap[0]));
+	(void)PE_parse_boot_argn("scmi_cap1", &dom_default_cap[1], sizeof(dom_default_cap[1]));
+	psci_idle_enable();
+
+	/* Map SM8850 TSENS v2 TM blocks for live die temperature monitoring. */
+	for (unsigned g = 0; g < 4; g++) {
+		sm8850_tsens_va[g] = ml_io_map(sm8850_tsens[g].tm_phys, 0x1000);
+	}
+	for (uint32_t d = 0; d < 2 && d < scmi_domains; d++) {
+		uint32_t max_idx = dom_n[d] - 1;
+		uint32_t sus = scmi_sustained[d];
+		uint32_t hw_cap = (sus > 0 && sus <= max_idx) ? sus : MIN(scmi_top[d], max_idx);
+
+		dom_top[d] = MIN(dom_default_cap[d], hw_cap);
+		dom_lvl[d] = MIN(dom_active_floor[d], dom_top[d]);
+		(void)scmi_set_any(d, dom_lvl[d]);
+		hakios_say("scmi-perf: gov domain %u (cpus %u..%u, %s): %u..%u MHz, active_floor=%u (%u MHz), cap=%u (%u MHz)\n",
+		    d, dom_first[d], dom_first[d] + dom_cnt[d] - 1,
+		    scmi_fc_set[d].valid ? "fastchannel" : "mailbox",
+		    dom_khz[d][0] / 1000u, dom_khz[d][dom_top[d]] / 1000u,
+		    dom_active_floor[d], dom_khz[d][dom_active_floor[d]] / 1000u,
+		    dom_top[d], dom_khz[d][dom_top[d]] / 1000u);
+	}
+	for (uint32_t c = 0; c < ncpus; c++) {
+		(void)ml_cpu_idle_time((int)c, &idle_prev[c]);
+	}
+	stamp = last_log = mach_absolute_time();
+	nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &log_interval);
+
+	for (uint64_t round = 0; !__atomic_load_n(&scmi_leaving, __ATOMIC_RELAXED); round++) {
+		delay_for_interval(SCMI_GOV_MS, NSEC_PER_MSEC);
+		if (__atomic_load_n(&scmi_leaving, __ATOMIC_RELAXED)) {
+			break;
+		}
+		uint64_t now = mach_absolute_time();
+		uint64_t span = now > stamp ? (now - stamp) : 1;
+		uint32_t busy_pm[8] = { 0 };
+
+		stamp = now;
+		for (uint32_t c = 0; c < ncpus; c++) {
+			uint64_t idle = 0, di;
+
+			if (!ml_cpu_idle_time((int)c, &idle)) {
+				continue;
+			}
+			di = idle >= idle_prev[c] ? (idle - idle_prev[c]) : 0;
+			idle_prev[c] = idle;
+			busy_pm[c] = di >= span ? 0u : (uint32_t)(1000ull - di * 1000ull / span);
+			cpu_busy_sum[c] += busy_pm[c];
+		}
+		cpu_wins++;
+
+		/* Every ~96 ms: read SM8850 TSENS v2 junction temps and update thermal level caps. */
+		if ((round % 6u) == 0) {
+			int32_t hot[2] = { INT32_MIN, INT32_MIN };
+			uint32_t next_shed = shed_mask;
+
+			for (uint32_t c = 0; c < ncpus; c++) {
+				int32_t t = c < 6 ? tsens_max_of(0, 2u * c, 2u) : tsens_max_of(1, 2u * (c - 6u), 2u);
+				uint32_t d = c < 6 ? 0u : 1u;
+
+				if (t == INT32_MIN) {
+					continue;
+				}
+				if (t > hot[d]) {
+					hot[d] = t;
+				}
+				if (c != 0 && t >= SCMI_T_EMERG) {
+					next_shed |= (1u << c);
+				} else if (t < SCMI_T_EMERG_CLEAR) {
+					next_shed &= ~(1u << c);
+				}
+			}
+			for (uint32_t d = 0; d < 2 && d < scmi_domains; d++) {
+				uint32_t cap = dom_tcap[d];
+
+				if (hot[d] == INT32_MIN) {
+					continue;
+				}
+				if (hot[d] >= SCMI_T_EMERG) {
+					cap = d == 0 ? 6u : 1u; /* 1.11 GHz / 883 MHz strong cool clamp */
+				} else if (hot[d] >= SCMI_T_HEAVY) {
+					uint32_t cool_lvl = d == 0 ? 10u : 5u; /* 1.56 GHz / 1.38 GHz */
+					uint32_t from = MIN(cap, dom_lvl[d]);
+					cap = from > 0 ? MIN(from - 1u, cool_lvl) : 0u;
+				} else if (hot[d] >= SCMI_T_STEP_START) {
+					uint32_t from = MIN(cap, dom_lvl[d]);
+					cap = from > 0 ? from - 1u : 0u;
+				} else if (hot[d] < SCMI_T_STEP_CLEAR && cap != UINT32_MAX) {
+					cap = (cap + 1u >= dom_top[d]) ? UINT32_MAX : (cap + 1u);
+				}
+				dom_tcap[d] = cap;
+			}
+			if (next_shed != shed_mask) {
+				uint32_t all_mask = (1u << ncpus) - 1u;
+
+				shed_mask = next_shed;
+				sched_perfcontrol_update_recommended_cores((all_mask & ~shed_mask) | 1u);
+				hakios_say("scmi-perf: thermal core-shed mask=%#x (little=%d.%dC big=%d.%dC)\n",
+				    shed_mask, hot[0] / 10, (hot[0] < 0 ? -hot[0] : hot[0]) % 10,
+				    hot[1] / 10, (hot[1] < 0 ? -hot[1] : hot[1]) % 10);
+			}
+		}
+
+		/* Per-domain schedutil frequency scaling (1.25x busiest core, immediate up, 4-window down). */
+		for (uint32_t d = 0; d < 2 && d < scmi_domains; d++) {
+			uint32_t busiest = 0;
+
+			for (uint32_t c = dom_first[d]; c < dom_first[d] + dom_cnt[d] && c < ncpus; c++) {
+				if (busy_pm[c] > busiest) {
+					busiest = busy_pm[c];
+				}
+			}
+			dom_busy_sum[d] += busiest;
+			dom_khz_sum[d] += dom_khz[d][dom_lvl[d]];
+			dom_wins[d]++;
+
+			uint64_t need = (uint64_t)dom_khz[d][dom_lvl[d]] * busiest * 5ull / 4000ull;
+			if (busiest >= 900u && need < 2ull * dom_khz[d][dom_lvl[d]]) {
+				need = 2ull * dom_khz[d][dom_lvl[d]];
+			}
+			dom_quiet[d] = busiest < 100u ? (dom_quiet[d] + 1u) : 0u;
+			uint32_t top = MIN(dom_top[d], dom_tcap[d]);
+			uint32_t flr = dom_quiet[d] >= 12u ? 0u : MIN(dom_active_floor[d], top);
+			uint32_t want = flr;
+
+			while (want < top && dom_khz[d][want] < need) {
+				want++;
+			}
+			if (dom_lvl[d] > top) {
+				dom_down[d] = 0;
+			} else if (want > dom_lvl[d]) {
+				dom_down[d] = 0;
+			} else if (want < dom_lvl[d]) {
+				dom_want_down[d] = dom_down[d] != 0 ? MAX(want, dom_want_down[d]) : want;
+				if (++dom_down[d] < 4u) {
+					continue;
+				}
+				want = MIN(dom_want_down[d], top);
+				dom_down[d] = 0;
+			} else {
+				dom_down[d] = 0;
+				continue;
+			}
+			if (want != dom_lvl[d] && scmi_set_any(d, want) == 0) {
+				dom_lvl[d] = want;
+				dom_changes[d]++;
+			}
+		}
+
+		if (now - last_log >= log_interval) {
+			int32_t t0 = tsens_max_of(0, 0, 12), t1 = tsens_max_of(1, 0, 4);
+			int32_t tg = tsens_max_of(2, 0, 11), td = tsens_max_of(3, 11, 1);
+			uint64_t ret_tot = 0, wfi_tot = 0;
+
+			for (unsigned c = 0; c < 8; c++) {
+				ret_tot += psci_ret_cnt[c];
+				wfi_tot += psci_wfi_cnt[c];
+			}
+			last_log = now;
+			hakios_say("scmi-perf: gov d0=%uMHz(lvl%u,busy%u%%,cap%d) d1=%uMHz(lvl%u,busy%u%%,cap%d) "
+			    "temp little=%d.%dC big=%d.%dC gpu=%d.%dC ddr=%d.%dC ret=%llu wfi=%llu "
+			    "cpu%%=%u,%u,%u,%u,%u,%u|%u,%u\n",
+			    dom_wins[0] ? (uint32_t)(dom_khz_sum[0] / dom_wins[0] / 1000u) : 0u, dom_lvl[0],
+			    dom_wins[0] ? (uint32_t)(dom_busy_sum[0] / dom_wins[0] / 10u) : 0u,
+			    dom_tcap[0] == UINT32_MAX ? -1 : (int)dom_tcap[0],
+			    dom_wins[1] ? (uint32_t)(dom_khz_sum[1] / dom_wins[1] / 1000u) : 0u, dom_lvl[1],
+			    dom_wins[1] ? (uint32_t)(dom_busy_sum[1] / dom_wins[1] / 10u) : 0u,
+			    dom_tcap[1] == UINT32_MAX ? -1 : (int)dom_tcap[1],
+			    t0 == INT32_MIN ? 0 : t0 / 10, t0 == INT32_MIN ? 0 : (t0 < 0 ? -t0 : t0) % 10,
+			    t1 == INT32_MIN ? 0 : t1 / 10, t1 == INT32_MIN ? 0 : (t1 < 0 ? -t1 : t1) % 10,
+			    tg == INT32_MIN ? 0 : tg / 10, tg == INT32_MIN ? 0 : (tg < 0 ? -tg : tg) % 10,
+			    td == INT32_MIN ? 0 : td / 10, td == INT32_MIN ? 0 : (td < 0 ? -td : td) % 10,
+			    ret_tot - last_ret_total, wfi_tot - last_wfi_total,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[0] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[1] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[2] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[3] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[4] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[5] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[6] / cpu_wins / 10u) : 0u,
+			    cpu_wins ? (unsigned)(cpu_busy_sum[7] / cpu_wins / 10u) : 0u);
+			last_ret_total = ret_tot;
+			last_wfi_total = wfi_tot;
+			cpu_wins = 0;
+			for (unsigned c = 0; c < 8; c++) {
+				cpu_busy_sum[c] = 0;
+			}
+			for (uint32_t d = 0; d < 2; d++) {
+				dom_busy_sum[d] = dom_khz_sum[d] = dom_wins[d] = 0;
+				dom_changes[d] = 0;
+			}
+		}
+	}
+	scmi_gov_active = false;
+	thread_terminate(current_thread());
+}
 
 static volatile uint32_t *
 scmi_word(unsigned offset)
@@ -135,7 +564,7 @@ hakios_scmi_perf_init(void)
 	unsigned words;
 
 	if (!hakios_board_has(HAKIOS_HAS_CPUFREQ_SCMI) ||
-	    !PE_parse_boot_argn("scmi_perf", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 2) {
+	    !PE_parse_boot_argn("scmi_perf", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 3) {
 		return;
 	}
 	scmi_doorbell = board->scmi_perf.doorbell;
@@ -202,7 +631,38 @@ hakios_scmi_perf_init(void)
 		scmi_floor[domain] = MAX(level, limits[1]);
 		scmi_domains++;
 	}
-	if (enabled >= 2) {
+	if (enabled == 3) {
+		thread_t gov_th;
+
+		for (unsigned domain = 0; domain < scmi_domains; domain++) {
+			if (scmi_probe_fc(domain)) {
+				uint32_t test_lvl = domain == 0 ? 5u : 12u;
+				uint32_t got = UINT32_MAX;
+
+				scmi_fc_write(domain, test_lvl);
+				delay_for_interval(2, NSEC_PER_MSEC);
+				lck_mtx_lock(&scmi_lock);
+				if (scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &got, 1, &words) != 0 || words < 1) {
+					got = UINT32_MAX;
+				}
+				lck_mtx_unlock(&scmi_lock);
+				hakios_say("scmi-perf: domain %u fastchannel probe lvl %u -> fw=%d (reg=%u)\n",
+				    domain, test_lvl, (int)got, *(volatile uint32_t *)scmi_fc_set[domain].reg);
+				if (got == test_lvl) {
+					scmi_now[domain] = test_lvl;
+				} else {
+					scmi_fc_set[domain].valid = false;
+				}
+			}
+		}
+		scmi_handed = scmi_domains;
+		scmi_gov_active = true;
+		if (kernel_thread_start(scmi_gov_thread, NULL, &gov_th) == KERN_SUCCESS) {
+			thread_deallocate(gov_th);
+		} else {
+			scmi_gov_active = false;
+		}
+	} else if (enabled == 2) {
 		for (unsigned domain = 0; domain < scmi_domains; domain++) {
 			int status = scmi_set(domain, scmi_top[domain]);
 			uint32_t level = 0;
@@ -304,6 +764,8 @@ hakios_scmi_perf_quiesce(void)
 {
 	unsigned domain, i;
 
+	__atomic_store_n(&scmi_leaving, true, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&psci_idle_mode, 0, __ATOMIC_SEQ_CST);
 	for (domain = 0; domain < scmi_domains && scmi_now[domain] == scmi_found[domain]; domain++) {
 	}
 	if (domain == scmi_domains) {

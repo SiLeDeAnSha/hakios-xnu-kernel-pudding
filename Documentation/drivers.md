@@ -117,12 +117,15 @@ side to see it by.
 | `bsd/dev/board/adsp.c` | The audio DSP: started, and spoken to. Also carries the battery manager. | `adsp`, `adsp { }` / `adsp=1` | phone: the firmware directory, memory size and the gauge's units are data (`adsp { }`); the DSP's own addresses are the 7-series' |
 | `bsd/dev/board/audio.c` | `/dev/hakios-audio`: what Darwin plays, to whichever sink is there. | — | any |
 | `bsd/dev/board/sound.c`, `board/guard.c` | What the DSP is told so the AW88261 speakers play; speaker protection. | `speaker-aw88261` / `sound=N` with `adsp=1` | part; the sound's pins, its TDM interface and the DSP's stream are data (`speaker { }`, `smmu { }`) |
+| `bsd/dev/board/speaker_cs35l43.c`, `board/sound_spf.c` | Two Cirrus Logic CS35L43 smart amplifiers on I2C and AudioReach SPF GPR playback path. | `speaker-cs35l43` / `speaker_probe=1..2`; `sound=N` with `adsp=1` | part (SM8850 / Xiaomi 17); uses `pins { }` and `smmu { }` (`audio-stream`) |
 | `bsd/dev/board/mic.c` | The microphones on a WCD938x codec, through the DSP. | `mic-wcd938x` / `mic=N` with `adsp=1` | part; the codec's reset pin is data (`mic { }`), and so are the LPASS blocks and the SoundWire pins (`lpass { }`) |
+| `bsd/dev/board/mic_wcd939x.c` | WCD939x codec microphones over SM8850 VA SoundWire v2.0 and AudioReach SPF GPR. | `mic-wcd939x` / `mic=N` with `adsp=1` | part (SM8850); uses `pins { }`, `lpass { }`, `smmu { }`, `mic { }` |
 | `bsd/dev/board/speaker.c` | Two Awinic AW88261 amplifiers on I2C. | `speaker-aw88261` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt and the sound's four pins are data (`speaker { }`) |
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 vibration motor driver. | `haptic-aw86927` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/haptic_qcom.c` | A Qualcomm PMIC HV-Haptics module over SPMI (PMIH010x / HAP530_HV). | `haptic-qcom-hv` / `haptic=` | part; the arbiter (`spmi { }` with `cnfg1` for bus 1) and the peripherals and motor limits are data (`haptic-hv { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
+| `bsd/dev/board/camera_sm8850.c` | SM8850 Titan Camera bring-up: PM8010 over SPMI-1, cambistmclkcc/camcc, bit-banged CCI sensor ID, and TPG13 -> CSID-lite0 -> VFE-lite0 DDR capture. | `camera-sm8850` / `cam8850=1..3` | part (SM8850); uses `pins { }`, `clocks { }`, `rpmh { }`, `spmi { }`, `smmu { }` |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
 
 ## Wi-Fi, network
@@ -175,10 +178,11 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/bt_uart.c` | Qualcomm Bluetooth power, H4 identification, and the controller's packets through the UART. | `bluetooth-wcn-uart` / `bt=-1`, `bt=1`, `bt=2` | data (`bluetooth { }`, `pins { }`, `clocks { }`, `rpmh { }`, `spmi { }`); shared SPMI v5/v6 |
 | `bsd/dev/board/bt_host.c`, `bt_hci.h`, `iokit/Kernel/BoardBluetooth.cpp` | Darwin's side of Bluetooth: bluetoothd's service, nodes, Skywalk channel and kernel control; what is answered or changed between it and the controller. | `bt=2`, `bt_quirks=` | any controller a driver hands over (`include/board/bt.h`) |
 | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
+| `bsd/dev/board/pcie_qcom.c`, `board/mhi_bhi.c` | SM8850 PCIe0 RC (QMP Gen3x2 PHY, PARF, BDF->SID SMMU) and WCN786x ("Peach") endpoint with MHI/BHI/BHIE and IPCR/QMI. | `pcie-wifi-wcn786x` / `pcie_wifi=1..3` | part (SM8850); uses `pins { }`, `clocks { }`, `rpmh { }`, `smmu { }` |
 | `bsd/dev/board/lx.c`, `board/qmi.c`, `board/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel. | — | any |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
-| `bsd/dev/board/mpss.c`, `board/ipa.c`, `board/nas.c`, `board/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path. | `modem-sm7325` / `modem=1` | part |
+| `bsd/dev/board/mpss.c`, `board/ipa.c`, `board/nas.c`, `board/cell.c` | The modem: started through TrustZone, its file systems served from the flash, the SIM and the network's registration, the IPA's data path (SM7325 IPA v4.11 and SM8850 dual-image PAS + RO-UFS rmtfs + IPA v5.5). | `modem-sm7325`, `modem-sm8850` / `modem=1`, `modem_step=N` | part |
 | `bsd/dev/board/virtio_net.c` | QEMU's network device behind `en0`. | `virtio` / `virtio_net=1` | any (QEMU) |
 
 ## Storage, file systems

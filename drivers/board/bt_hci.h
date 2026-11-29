@@ -143,9 +143,39 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 			data = 64;
 			first = 0x51;
 		} else if (op == 0xfce2) {
-			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 : sub == 0x2d ? 4 : sub == 0x05 || sub == 0x0a ? 1 : 0;
+			/* Olympic 0xfce2: _BCM_ByteStreamEventParser requires >= 2 bytes after status (sub-opcode + data). */
+			if (sub == 0x15 || sub == 0x36) {
+				data = 16;
+			} else if (sub == 0x0d) {
+				data = 8;
+			} else if (sub == 0x2d) {
+				data = 4;
+			} else if (sub == 0x2c) {
+				data = 4;
+				first = sub;
+			} else if (sub == 0x05 || sub == 0x0a) {
+				data = 1;
+			} else if (sub == 0x2a) {
+				data = 0;
+			} else {
+				data = 2;
+				first = sub;
+			}
 		} else if (op == 0xfd48) {
 			data = 1;
+		} else if (op == 0xfdda) {
+			/* BD_VSC_READ_PROP_LOCAL_FEATURES (_BCM_ProprietaryLocalFeaturesEventParser reads u32). */
+			data = 4;
+		} else if (op == 0xfe0a) {
+			/* _BCM_ReadProprietaryRemoteFeatures (_BCM_ProprietaryRemoteFeaturesEventParser reads u16 + u32). */
+			data = 6;
+		} else if (op == 0xfe3b) {
+			/* _BCM_LowPowerCoreStatsEventParser (EnhancedProfilingStats) reads 0xd4 (212) bytes of counters. */
+			data = 216;
+		} else if (op == 0xfe2c || op == 0xfe2a || op == 0xfe29 || op == 0xfdf6 || op == 0xfdd0 || op == 0xfdd7) {
+			/* MatchTable / ScanCore / LP-Core VSCs: echo sub-opcode + padding so _BCM_MatchTableConfigEventParser etc. never assert. */
+			data = 4;
+			first = sub;
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}
@@ -158,6 +188,11 @@ static inline unsigned
 bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 {
 	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
+		return 0;
+	}
+	/* Drop Qualcomm WCN786x (Ganges) unsolicited firmware diag ACL packets on handle 0x0edc (02 dc 2e ...). */
+	if (n >= 5 && p[0] == BT_H4_ACL && (quirks & BT_Q_VENDOR_EVENTS) &&
+	    (((uint16_t)p[1] | ((uint16_t)(p[2] & 0x0fu) << 8)) == 0x0edcu)) {
 		return 0;
 	}
 	/* Read Local Supported Commands (0x1002): 64 bytes of bits after the status */

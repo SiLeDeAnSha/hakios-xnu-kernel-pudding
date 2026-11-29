@@ -64,11 +64,104 @@ kinds(void)
 	n = tlv(file, 5, 30);
 	CHECK(bt_qca_identify(file, n).kind == BT_QCA_NOT_ONE, "a type there is not");
 
+	/* multi-set NVM outer header (type 4) wrapping a type-2 tag set (WCN6855/WCN7850/WCN786x) */
+	memset(file, 0, 128);
+	file[0] = 4;
+	file[1] = 20;
+	file[4] = 2;
+	file[5] = 16;
+	f = bt_qca_identify(file, 24);
+	CHECK(f.kind == BT_QCA_NVM && f.mode == BT_QCA_ANSWERS_ALL, "type-4 multi-set NVM wrapper");
+	file[4] = 1;    /* wrong inner type */
+	CHECK(bt_qca_identify(file, 24).kind == BT_QCA_NOT_ONE, "type-4 wrapper with non-NVM inner type rejected");
+	file[4] = 2;
+	file[5] = 20;   /* inner length exceeds outer length - 4 */
+	CHECK(bt_qca_identify(file, 24).kind == BT_QCA_NOT_ONE, "type-4 wrapper with oversized inner length rejected");
+	CHECK(bt_qca_identify(file, 7).kind == BT_QCA_NOT_ONE, "type-4 wrapper too short");
+
 	memset(file, 0, 64);
 	memcpy(file, "\x7f" "ELF\x01\x01\x01", 7);
-	CHECK(bt_qca_identify(file, 64).kind == BT_QCA_ELF && bt_qca_identify(file, 64).mode == BT_QCA_ANSWERS_ALL, "an ELF patch");
+	CHECK(bt_qca_identify(file, 64).kind == BT_QCA_ELF && bt_qca_identify(file, 64).mode == BT_QCA_NO_EITHER,
+	    "an ELF patch skips per-segment ACKs (BT_QCA_NO_EITHER)");
 	CHECK(bt_qca_identify(file, 15).kind == BT_QCA_NOT_ONE, "too short to be one");
 	CHECK(bt_qca_identify(file, 3).kind == BT_QCA_NOT_ONE && bt_qca_identify(NULL, 64).kind == BT_QCA_NOT_ONE, "nothing at all");
+}
+
+/* append one NVM tag (id, len, 8 reserved bytes, value) at dst; returns bytes written */
+static uint32_t
+nvm_tag(uint8_t *dst, uint16_t id, const uint8_t *val, uint16_t len)
+{
+	dst[0] = (uint8_t)id;
+	dst[1] = (uint8_t)(id >> 8);
+	dst[2] = (uint8_t)len;
+	dst[3] = (uint8_t)(len >> 8);
+	memset(dst + 4, 0, 8);
+	memcpy(dst + 12, val, len);
+	return 12u + len;
+}
+
+/* NVM Tag 17 (IBS + baud rate) and Tag 27 (deep sleep) sanitization for both type-2 and type-4 files */
+static void
+sanitize(void)
+{
+	static const uint8_t bdaddr[] = { 0xad, 0x5a, 0x01, 0x00, 0x55, 0x78 };
+	static const uint8_t hci_ganges[] = { 0x95, 0x11, 0x22, 0x00, 0x2e, 0x00 }; /* IBS bit7 + 3.2 Mbps */
+	static const uint8_t sleep_on[] = { 0x01, 0x01, 0x0a, 0x28 };
+	uint32_t off, total;
+
+	/* direct type-2 NVM */
+	memset(file, 0, sizeof(file));
+	off = 4;
+	off += nvm_tag(file + off, 2, bdaddr, sizeof(bdaddr));
+	uint32_t tag17_off = off;
+	off += nvm_tag(file + off, 17, hci_ganges, sizeof(hci_ganges));
+	uint32_t tag27_off = off;
+	off += nvm_tag(file + off, 27, sleep_on, sizeof(sleep_on));
+	total = off - 4;
+	file[0] = 2;
+	file[1] = (uint8_t)total;
+	file[2] = (uint8_t)(total >> 8);
+	file[3] = (uint8_t)(total >> 16);
+
+	CHECK(bt_qca_sanitize_nvm(file, off) == 2, "two tags sanitized in type-2 NVM");
+	CHECK(memcmp(file + 4 + 12, bdaddr, sizeof(bdaddr)) == 0, "unrelated Tag 2 untouched");
+	CHECK(file[tag17_off + 12] == 0x15 && file[tag17_off + 13] == 0x00 && file[tag17_off + 14] == 0x22,
+	    "Tag 17: IBS cleared, baud forced to 115200, byte 2 preserved (%#x %#x %#x)",
+	    file[tag17_off + 12], file[tag17_off + 13], file[tag17_off + 14]);
+	CHECK(file[tag27_off + 12] == 0x00 && file[tag27_off + 13] == 0x01, "Tag 27: deep sleep bit cleared");
+	CHECK(bt_qca_sanitize_nvm(file, off) == 0, "idempotent: already clean returns 0");
+	CHECK(bt_qca_sanitize_nvm_baud(file, off, 0x0e) == 1 && file[tag17_off + 13] == 0x0e && file[tag17_off + 12] == 0x15,
+	    "explicit 3 Mbps baud_code preserved with IBS off (%#x %#x)", file[tag17_off + 12], file[tag17_off + 13]);
+
+	/* multi-set type-4 NVM wrapping two type-2 sets */
+	memset(file, 0, sizeof(file));
+	uint32_t set1 = 8;
+	uint32_t set1_len = nvm_tag(file + set1, 17, hci_ganges, sizeof(hci_ganges));
+	file[4] = 2;
+	file[5] = (uint8_t)set1_len;
+	uint32_t set2_hdr = set1 + set1_len;
+	uint32_t set2_len = nvm_tag(file + set2_hdr + 4, 27, sleep_on, sizeof(sleep_on));
+	file[set2_hdr] = 2;
+	file[set2_hdr + 1] = (uint8_t)set2_len;
+	uint32_t outer_len = (set2_hdr + 4 + set2_len) - 4;
+	file[0] = 4;
+	file[1] = (uint8_t)outer_len;
+	file[2] = (uint8_t)(outer_len >> 8);
+
+	CHECK(bt_qca_identify(file, 4 + outer_len).kind == BT_QCA_NVM, "two-set type-4 identified as NVM");
+	CHECK(bt_qca_sanitize_nvm(file, 4 + outer_len) == 2, "both inner sets sanitized in type-4 NVM");
+	CHECK(file[set1 + 12] == 0x15 && file[set1 + 13] == 0x00, "set 1 Tag 17 sanitized");
+	CHECK(file[set2_hdr + 4 + 12] == 0x00, "set 2 Tag 27 sanitized");
+
+	/* truncated / invalid buffers must not fault */
+	file[0] = 2;
+	file[1] = 20;
+	file[4] = 17;
+	file[5] = 0;
+	file[6] = 0xff;
+	file[7] = 0xff;
+	CHECK(bt_qca_sanitize_nvm(file, 24) == 0, "oversized tag_len stops cleanly");
+	CHECK(bt_qca_sanitize_nvm(NULL, 64) == 0 && bt_qca_sanitize_nvm(file, 3) == 0, "null/short buffer safe");
 }
 
 /* every byte of a file, in order, in segments of 243 at most, each the TLV request of 0xfc00 */
@@ -142,7 +235,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "kinds", kinds }, { "sanitize", sanitize }, { "segments", segments }, { "answered", answered }, { "answers", answers },
 	};
 
 	if (argc < 2) {

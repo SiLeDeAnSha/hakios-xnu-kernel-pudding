@@ -81,6 +81,11 @@ board_bt_publish(void)
 		made->release();
 		return ENXIO;
 	}
+	/* Also attach under gIODTPlane so iOS 27.2 marconi-bt DeviceTree MAC lookup matches. */
+	if (IORegistryEntry * dt = IORegistryEntry::fromPath("/", gIODTPlane)) {
+		(void)made->attachToParent(dt, gIODTPlane);
+		dt->release();
+	}
 	made->registerService();
 	published = made;
 	IOLog("bt: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0], address[1],

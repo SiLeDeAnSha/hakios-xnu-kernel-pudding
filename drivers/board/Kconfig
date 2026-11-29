@@ -275,6 +275,59 @@ config SPEAKER_AMPS
 	help
 	  The amplifiers found on their bus and their state said (board/speaker.c, speaker_probe=).
 
+config SPEAKER_CS35L43
+	bool "Cirrus Logic CS35L43 dual speaker amplifiers on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  Dual Cirrus Logic CS35L43 smart amplifiers over bit-banged I2C with hardware VPBR brownout protection,
+	  strict -30 dB default ceiling, and panic-safe quiesce (board/speaker_cs35l43.c, speaker_probe=).
+
+config SOUND_SPF
+	bool "AudioReach SPF GPR speaker playback path"
+	default y
+	depends on AUDIO_DSP
+	select QCOM_TLMM
+	select QCOM_SMMU
+	select SPEAKER_CS35L43
+	help
+	  AudioReach SPF/GPR playback driver over ADSP adsp_apps channel feeding CS35L43 amps over PRI_TDM_RX_0
+	  with software guard protection (board/sound_spf.c, sound= with adsp=1).
+
+config MIC_WCD939X
+	bool "WCD939x codec microphones over VA SoundWire and AudioReach SPF GPR"
+	default y
+	depends on AUDIO_DSP
+	select QCOM_TLMM
+	select QCOM_SMMU
+	help
+	  Qualcomm WCD939x microphone capture over SM8850 VA SoundWire v2.0 and AudioReach SPF GPR
+	  feeding /dev/hakios-mic (board/mic_wcd939x.c, mic= with adsp=1).
+
+config PCIE_WIFI_WCN786X
+	bool "Qualcomm SM8850 PCIe0 RC + WCN786x Wi-Fi and MHI/BHI transport"
+	default y
+	select QCOM_TLMM
+	select QCOM_GCC
+	select QCOM_RPMH
+	select QCOM_SMMU
+	help
+	  SM8850 PCIe0 Root Complex (QMP Gen3x2 PHY, PARF, BDF->SID SMMU) and WCN786x ("Peach") endpoint bring-up
+	  with MHI/BHI/BHIE firmware loading and IPCR/QMI channels (board/pcie_qcom.c, board/mhi_bhi.c, pcie_wifi=).
+
+config CAMERA_SM8850
+	bool "SM8850 Titan Camera (PM8010 SPMI-1, camcc, CCI/I2C, TPG/VFE-lite)"
+	default y
+	select QCOM_TLMM
+	select QCOM_GCC
+	select QCOM_RPMH
+	select QCOM_SPMI
+	select QCOM_SMMU
+	help
+	  SM8850 Titan Camera stepped bring-up: PM8010 LDOs over SPMI-1 with strict voltage caps, cambistmclkcc/camcc
+	  clocks, bit-banged CCI sensor ID verify, and TPG13 -> CSID-lite0 -> VFE-lite0 DDR capture
+	  (board/camera_sm8850.c, cam8850=).
+
 config HAPTIC
 	bool "The vibration motor's driver chip"
 	default y

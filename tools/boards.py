@@ -158,7 +158,8 @@ BOARD_SCHEMA = {
                   'io_supply': (str, False), 'coordinates': ([int], True), 'image': ([int], False)},
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
-                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
+                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_spmi_bus': (int, False),
+                  'enable_ppid': (int, True),
                   'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
@@ -202,13 +203,19 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'touch-synaptics-tcm': ('pins', 'clocks', 'smmu', 'rpmh'),
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l43': ('pins', 'smmu'),
+                 'haptic-aw86927': ('pins',),
                  'haptic-qcom-hv': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass')}
+                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'),
+                 'pcie-wifi-wcn786x': ('pins', 'clocks', 'rpmh', 'smmu'),
+                 'mic-wcd938x': ('pins', 'lpass'), 'mic-wcd939x': ('pins', 'lpass', 'smmu'),
+                 'camera-sm8850': ('pins', 'clocks', 'rpmh', 'spmi', 'smmu'),
+                 'modem-sm8850': ('rpmh', 'ipc', 'smmu')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'haptic-qcom-hv')    # ... these through the arbiter's channels as well
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l43': 'audio_stream', 'wifi-wcn6750': 'wifi_stream',
+             'camera-sm7325': 'camera_stream', 'camera-sm8850': 'camera_stream'}
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325', 'camera-sm8850', 'haptic-qcom-hv')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -228,21 +235,27 @@ FEATURE_BOOTARGS = {
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
     'touch-synaptics-tcm': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+    'speaker-cs35l43': 'speaker_probe=1 looks; speaker_probe=2 probes; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'haptic-qcom-hv': 'haptic=1 looks; haptic=3 pulse; haptic=5 for Darwin',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
+    'camera-sm8850': 'cam8850=1 looks; cam8850=2 reads sensor ID; cam8850=3 captures TPG',
     'wifi-wcn6750': 'wifi=1',
+    'pcie-wifi-wcn786x': 'pcie_wifi=1 looks; pcie_wifi=2 links; pcie_wifi=3 boots MHI',
     'mic-wcd938x': 'mic=N with adsp=1',
+    'mic-wcd939x': 'mic=1 looks; mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'modem-sm8850': 'modem_step=N steps; modem=1',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
-PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'pcie', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-qcom-hv': 'haptic_hv', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic',
+                          'mic-wcd939x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-synaptics-tcm': 'touch_tcm',
                           'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu'}
@@ -251,6 +264,7 @@ TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
 TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06', 'touch-synaptics-tcm')
 HAPTIC_CHIPS = ('haptic-aw86927', 'haptic-qcom-hv')
+MODEM_CHIPS = ('modem-sm7325', 'modem-sm8850')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
@@ -354,6 +368,10 @@ def feature_needs(feature, board, soc):
     if feature == 'haptic-qcom-hv' and isinstance(hap_hv, dict) and hap_hv.get('bus', 0) == 1 and \
             isinstance(spmi, dict) and spmi.get('channel_map') and 'cnfg1' not in spmi:
         needs.append(f'cnfg1 in [spmi] of {soc_file} (its [haptic_hv] is on SPMI bus 1)')
+    bt_cfg = board.get('bluetooth')
+    if feature == 'bluetooth-wcn-uart' and isinstance(bt_cfg, dict) and bt_cfg.get('enable_spmi_bus', 0) == 1 and \
+            isinstance(spmi, dict) and spmi.get('channel_map') and 'cnfg1' not in spmi:
+        needs.append(f'cnfg1 in [spmi] of {soc_file} (its [bluetooth] enable_spmi_bus is 1)')
     smmu = soc.get('smmu')
     if feature in STREAM_OF and isinstance(smmu, dict) and STREAM_OF[feature] not in smmu:
         needs.append(f'{STREAM_OF[feature]} in [smmu] of {soc_file}')
@@ -577,8 +595,8 @@ def bluetooth_problems(where, bt, problems):
         if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
             problems.add(where, f'{key} is a nonzero page address')
     offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
-    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x60000 or n & 3 for n in offsets) or bt['clock_source'] > 0x5ffec:
-        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
+    if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x200000 or n & 3 for n in offsets) or bt['clock_source'] > 0x1fffec:
+        problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x200000')
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
     pins = bt['uart_pins'] + [bt['sw_ctrl']]
@@ -586,6 +604,8 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are five distinct TLMM pins, 0 to 255')
     if not 1 <= bt['uart_function'] <= 15:
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
+    if 'enable_spmi_bus' in bt and bt['enable_spmi_bus'] not in (0, 1):
+        problems.add(where, 'enable_spmi_bus is an SPMI bus index, 0 or 1')
     if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
         problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
     names = bt['supplies'] + [bt['rf_clock']]
@@ -893,6 +913,9 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in HAPTIC_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in HAPTIC_CHIPS if chip in data['features']) +
                          '" are drivers of different haptic motors: a board has one, list the one it has')
+        if sum(chip in data.get('features', []) for chip in MODEM_CHIPS) > 1:
+            problems.add(rel, 'features "' + '", "'.join(chip for chip in MODEM_CHIPS if chip in data['features']) +
+                         '" are drivers of different modem profiles: a board has one, list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -1151,6 +1174,7 @@ def table_text(socs, boards):
             out.append('\t\t.bluetooth = {')
             for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
                 out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            out.append(f'\t\t\t.enable_spmi_bus = {bt.get("enable_spmi_bus", 0)},')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')

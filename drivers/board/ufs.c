@@ -172,6 +172,18 @@ static uint32_t ufs_native_luns;                /* how many units are mapped (LU
 static volatile bool ufs_native_on;
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
 
+/*
+ * Standalone strictly-read-only partition table populated directly via UFSHC GPT scan when
+ * UEFI omits Block I/O (no ufs_shared_pa=) and ufs_native=1 is requested. ZERO write paths exist.
+ */
+struct ufs_ro_part {
+	char name[36];
+	uint8_t lun;
+	uint64_t start_lba, blocks;
+};
+static struct ufs_ro_part ufs_ro_parts[BLOCK_MAX_PARTS];
+static uint32_t ufs_ro_count;
+
 static LCK_GRP_DECLARE(ufs_lck_grp, "hakios-ufs");
 static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
 /* One writer at a time; never held while the mailbox is, nor while user memory is touched. */
@@ -1220,6 +1232,139 @@ ufs_entry(const char *name)
 	return BLOCK_MAX_PARTS;
 }
 
+static int
+ufs_ro_find(const char *name)
+{
+	for (uint32_t i = 0; i < ufs_ro_count; i++) {
+		if (strcmp(ufs_ro_parts[i].name, name) == 0) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static void
+ufs_standalone_init(uint64_t hc_pa, uint32_t mode)
+{
+	struct ufshc_loader offer = { .hc_pa = hc_pa };
+	uint8_t *hdr = NULL, *tbl = NULL;
+	uint32_t tbl_cap = 32768u;
+	uint32_t lun_mask = 0;
+
+	if (!ufshc_probe(&offer, mode == 2)) {
+		return;
+	}
+	ufshc_set_luns(0xffu);
+	if (ufshc_switch_in(true) != 0) {
+		printf("ufs: native standalone: could not switch transfer list in\n");
+		return;
+	}
+	hdr = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	tbl = kalloc_data(tbl_cap, Z_WAITOK | Z_ZERO);
+	if (hdr == NULL || tbl == NULL) {
+		printf("ufs: native standalone: no memory for GPT scan\n");
+		goto out;
+	}
+	for (uint8_t lun = 0; lun < 8 && ufs_ro_count < BLOCK_MAX_PARTS && ufshc_available(); lun++) {
+		uint32_t header_size, saved_crc, got_crc, count, entry_size, entries_crc;
+		uint64_t entries_lba, bytes, read_bytes;
+		uint32_t found = 0;
+		char preview[128] = "";
+		int p_at = 0;
+
+		if (ufshc_read(lun, 4096, hdr, 4096) != 0 || memcmp(hdr, "EFI PART", 8) != 0) {
+			continue;
+		}
+		header_size = *(uint32_t *)(hdr + 12);
+		saved_crc = *(uint32_t *)(hdr + 16);
+		entries_lba = *(uint64_t *)(hdr + 72);
+		count = *(uint32_t *)(hdr + 80);
+		entry_size = *(uint32_t *)(hdr + 84);
+		entries_crc = *(uint32_t *)(hdr + 88);
+		if (header_size < 92 || header_size > 4096 || count == 0 || count > 256 ||
+		    entry_size < 128 || entry_size > 512) {
+			continue;
+		}
+		*(uint32_t *)(hdr + 16) = 0;
+		got_crc = crc32(0, hdr, header_size);
+		if (got_crc != saved_crc) {
+			printf("ufs: native standalone: LUN %u GPT header CRC mismatch (%#x != %#x)\n", lun, got_crc, saved_crc);
+			continue;
+		}
+		bytes = (uint64_t)count * entry_size;
+		read_bytes = (bytes + 4095u) & ~4095ull;
+		if (read_bytes > tbl_cap) {
+			continue;
+		}
+		if (ufshc_read(lun, entries_lba * 4096ull, tbl, read_bytes) != 0) {
+			continue;
+		}
+		if (crc32(0, tbl, (size_t)bytes) != entries_crc) {
+			printf("ufs: native standalone: LUN %u GPT entries CRC mismatch\n", lun);
+			continue;
+		}
+		lun_mask |= 1u << lun;
+		for (uint32_t i = 0; i < count && ufs_ro_count < BLOCK_MAX_PARTS; i++) {
+			const uint8_t *e = tbl + (size_t)i * entry_size;
+			uint8_t any = 0;
+			uint64_t first_lba, last_lba;
+			struct ufs_ro_part *p;
+			unsigned n = 0;
+
+			for (unsigned j = 0; j < 16; j++) {
+				any |= e[j];
+			}
+			if (any == 0) {
+				continue;
+			}
+			first_lba = *(const uint64_t *)(e + 32);
+			last_lba = *(const uint64_t *)(e + 40);
+			if (first_lba > last_lba) {
+				continue;
+			}
+			p = &ufs_ro_parts[ufs_ro_count];
+			bzero(p, sizeof(*p));
+			for (unsigned c = 0; c < 35; c++) {
+				uint16_t ch = (uint16_t)(e[56 + 2 * c] | (e[56 + 2 * c + 1] << 8));
+
+				if (ch == 0) {
+					break;
+				}
+				p->name[n++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '_';
+			}
+			p->name[n] = 0;
+			if (n == 0) {
+				continue;
+			}
+			p->lun = lun;
+			p->start_lba = first_lba;
+			p->blocks = last_lba - first_lba + 1;
+			ufs_ro_count++;
+			found++;
+			if (found <= 6 && p_at < (int)sizeof(preview) - 20) {
+				p_at += snprintf(preview + p_at, sizeof(preview) - (size_t)p_at, "%s%s", found > 1 ? ", " : "", p->name);
+			}
+		}
+		printf("ufs: native standalone: LUN %u: %u GPT partitions (%s%s)\n", lun, found, preview, found > 6 ? ", ..." : "");
+	}
+	if (lun_mask != 0) {
+		ufshc_set_luns(lun_mask);
+		ufs_native_mapped = true;
+		ufs_native_on = true;
+		printf("ufs: native standalone: %u read-only GPT partitions discovered across LUN mask %#x (ZERO UFS writes)\n",
+		    ufs_ro_count, lun_mask);
+	} else {
+		ufshc_switch_out("no GPT partitions found");
+	}
+out:
+	if (hdr != NULL) {
+		kfree_data(hdr, 4096);
+	}
+	if (tbl != NULL) {
+		kfree_data(tbl, tbl_cap);
+	}
+}
+
 /*
  * For the kernel's own drivers (the modem's file systems, hakios_mpss.c): bytes [offset, offset + len)
  * of the partition of that name (or of its _a or _b slot), and how big it is. ENXIO without the
@@ -1231,7 +1376,36 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
 	uint32_t part;
 
 	if (ufs_page == NULL) {
-		return ENXIO;
+		int idx;
+
+		if (ufs_ro_count == 0 || !ufs_native_on) {
+			return ENXIO;
+		}
+		idx = ufs_ro_find(name);
+		for (const char *slot = "_a"; idx < 0 && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
+			char slotted[48];
+
+			snprintf(slotted, sizeof(slotted), "%s%s", name, slot);
+			idx = ufs_ro_find(slotted);
+		}
+		if (idx < 0) {
+			return ENOENT;
+		}
+		{
+			const struct ufs_ro_part *p = &ufs_ro_parts[idx];
+			uint64_t total = p->blocks * 4096ull;
+
+			if (bytes != NULL) {
+				*bytes = total;
+			}
+			if (len == 0) {
+				return 0;
+			}
+			if (offset > total || len > total - offset) {
+				return EINVAL;
+			}
+			return ufshc_read(p->lun, p->start_lba * 4096ull + offset, dst, len);
+		}
 	}
 	part = ufs_entry(name);
 	for (const char *slot = "_a"; part == BLOCK_MAX_PARTS && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
@@ -1642,7 +1816,14 @@ hakios_ufs_init(void)
 	vm_offset_t base;
 
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
-		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
+		uint32_t native = 0;
+
+		if (PE_parse_boot_argn("ufs_native", &native, sizeof(native)) && native != 0 &&
+		    hakios_board_has(HAKIOS_HAS_MODEM_SM8850)) {
+			/* SM8850 (pudding/soc.dtsi platform.ufs = 0x01d84000): standalone strict RO UFSHC GPT scan */
+			ufs_standalone_init(0x01d84000ULL, native);
+		}
+		return;                 /* no loader mailbox page; standalone RO UFSHC used if ufs_native=1 */
 	}
 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB);

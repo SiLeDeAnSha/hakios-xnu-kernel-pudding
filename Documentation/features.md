@@ -36,6 +36,11 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-synaptics-tcm` | `pins { }`; `clocks { }`; `smmu { }`; `rpmh { }` | `touch-tcm { }`: `serial-engine`, `gpi`, `gpi-ee-offset`, `gpii`, `streams`, `ufs-stream`, `clocks`, `vote-register`, `votes`, `bus-pins`, `bus-function`, `interrupt`, `reset`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `gpu-gen8` | `adreno { }`; `clocks { }`; `rpmh { }` | nothing | `gpu=1` |
 | `haptic-qcom-hv` | `spmi { }`: `channels` | `haptic-hv { }`: `cfg`, `pattern`, `vmax-mv`, `lra-period-us` | `haptic=1 looks; haptic=3 pulse; haptic=5 for Darwin` |
+| `speaker-cs35l43` | `pins { }`; `smmu { }`: `audio-stream` | nothing | `speaker_probe=1 looks; speaker_probe=2 probes; sound=N with adsp=1` |
+| `mic-wcd939x` | `pins { }`; `lpass { }`; `smmu { }` | `mic { }`: `codec-reset` | `mic=1 looks; mic=N with adsp=1` |
+| `pcie-wifi-wcn786x` | `pins { }`; `clocks { }`; `rpmh { }`; `smmu { }` | nothing | `pcie_wifi=1 looks; pcie_wifi=2 links; pcie_wifi=3 boots MHI` |
+| `camera-sm8850` | `pins { }`; `clocks { }`; `rpmh { }`; `spmi { }`: `channels`; `smmu { }`: `camera-stream` | nothing | `cam8850=1 looks; cam8850=2 reads sensor ID; cam8850=3 captures TPG` |
+| `modem-sm8850` | `rpmh { }`; `ipc { }`; `smmu { }` | nothing | `modem_step=N steps; modem=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

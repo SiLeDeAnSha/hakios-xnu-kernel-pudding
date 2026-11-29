@@ -25,8 +25,8 @@
 	// gpu-gen8        an Adreno Gen8 GPU (e.g. Adreno 840v2 on SM8850) behind a GMU (gpu=1); needs adreno { } in the SoC file
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics-tcm, speaker-aw88261, haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics-tcm, speaker-aw88261, speaker-cs35l43, haptic-aw86927, haptic-qcom-hv, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// camera-sm7325, camera-sm8850, wifi-wcn6750, pcie-wifi-wcn786x, mic-wcd938x, mic-wcd939x, modem-sm7325, modem-sm8850, bluetooth-wcn-uart
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -351,6 +351,7 @@
 		// votes = <3 0 2 1 10>;           // core_2x, core, m_ahb, s_ahb, SE bit numbers
 		// uart-pins = <24 25 26 27>;      // TLMM CTS, RTS, TX, RX, in that order
 		// uart-function = <1>;           // TLMM alternate function
+		// enable-spmi-bus = <0>;         // optional: SPMI bus index for enable-ppid (0 default; 1 uses spmi.cnfg1 on v8)
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
 		// sw-ctrl = <18>;                // TLMM input, controller ready
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order

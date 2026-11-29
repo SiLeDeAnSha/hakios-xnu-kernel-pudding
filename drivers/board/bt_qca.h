@@ -6,17 +6,19 @@
  *
  * What the files are and how they are sent is Qualcomm's protocol as Linux's drivers/bluetooth/btqca.c speaks it
  * (written here from what that driver does, not from its code):
- *   - a TLV file: one header word, its type in the low byte (1 the patch, 2 the NVM) and the length of what follows in
- *     the three above; a patch's own header then says, among the rest, its "download mode": which answers the
- *     controller leaves out while the segments come;
- *   - an ELF file (.mbn, the newer chips' patch): sent as it is, every segment answered;
+ *   - a TLV file: one header word, its type in the low byte (1 the patch, 2 the NVM, or 4 a multi-set NVM
+ *     wrapper enclosing type-2 sets) and the length of what follows in the three above; a patch's own header then
+ *     says, among the rest, its "download mode": which answers the controller leaves out while the segments come;
+ *   - an ELF file (.mbn, the newer chips' patch): sent as it is with BT_QCA_NO_EITHER (Linux btqca.c
+ *     QCA_SKIP_EVT_VSE_CC: non-final segments are not answered; only the last segment is);
  *   - either goes in segments of at most 243 bytes, each the vendor command 0xfc00 with the sub-command 0x1e (TLV
  *     request), the segment's length, and the segment; the controller answers each with a vendor event (0xff) whose
  *     response type is that sub-command and whose status is 0 -- or with a Command Complete of 0xfc00, status 0 --
  *     unless the download mode says it leaves that answer out; the last segment is answered whatever the mode says.
  *
- * The NVM is sent as it is: Linux changes two of its tags to turn on the controller's in-band sleep and a faster UART,
- * which board/bt_uart.c, at 115200 baud without that sleep protocol, does not want.
+ * NVM sanitization (bt_qca_sanitize_nvm): Android NVM blobs (such as Ganges/WCN786x gngbtnv20.*) often ship with
+ * Tag 17 set to 3.0/3.2 Mbps and/or SW IBS enabled, and Tag 27 deep sleep enabled. Because board/bt_uart.c stays at
+ * 115200 baud with IBS disabled, those tags are sanitized on a mutable copy before download.
  */
 #ifndef BOARD_BT_QCA_H
 #define BOARD_BT_QCA_H
@@ -29,11 +31,13 @@
 #define BT_QCA_TLV_REQUEST      0x1e    /* the sub-command of 0xfc00 that carries a segment */
 #define BT_QCA_OPCODE           0xfc00u /* EDL: Qualcomm's vendor command */
 #define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)        /* a segment's H4 command, whole */
+#define BT_QCA_TAG_HCI          17u     /* EDL_TAG_ID_HCI: SW IBS ([0] bit 7) + UART baud ([1] on WCN3991+) */
+#define BT_QCA_TAG_DEEP_SLEEP   27u     /* EDL_TAG_ID_DEEP_SLEEP: deep sleep enable ([0] bit 0) */
 
 enum bt_qca_kind {
 	BT_QCA_NOT_ONE = 0,             /* a file that is none of these, or one that says it is longer than it is */
 	BT_QCA_PATCH,                   /* a TLV patch (type 1) */
-	BT_QCA_NVM,                     /* a TLV configuration (type 2) */
+	BT_QCA_NVM,                     /* a TLV configuration (type 2, or type 4 wrapper around type 2) */
 	BT_QCA_ELF,                     /* an ELF patch (.mbn) */
 };
 
@@ -45,7 +49,7 @@ enum bt_qca_kind {
 
 struct bt_qca_file {
 	enum bt_qca_kind kind;
-	uint8_t mode;                   /* BT_QCA_ANSWERS_ALL ... BT_QCA_NO_EITHER (a TLV patch's; ANSWERS_ALL otherwise) */
+	uint8_t mode;                   /* BT_QCA_ANSWERS_ALL ... BT_QCA_NO_EITHER (patch/ELF; ANSWERS_ALL for NVM) */
 	uint16_t product, rom_build, patch_version;     /* a TLV patch's header says them; 0 otherwise */
 };
 
@@ -53,6 +57,12 @@ static inline uint32_t
 bt_qca_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static inline uint16_t
+bt_qca_le16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | (uint16_t)p[1] << 8);
 }
 
 /*
@@ -72,6 +82,7 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 	}
 	if (size >= 16 && data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') {
 		f.kind = BT_QCA_ELF;
+		f.mode = BT_QCA_NO_EITHER;      /* Linux btqca.c: ELF_TYPE_PATCH skips per-segment ACKs; last segment ACKed */
 		return f;
 	}
 	if (size < 4) {
@@ -96,9 +107,102 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 	case 2:
 		f.kind = BT_QCA_NVM;
 		return f;
+	case 4:
+		/* Multi-set NVM wrapper (WCN6855/WCN7850/WCN786x): outer type 4 enclosing type-2 NVM tag set(s). */
+		if (size >= 8 && length >= 4) {
+			uint32_t inner = bt_qca_le32(data + 4);
+			uint32_t ilen = inner >> 8;
+
+			if ((inner & 0xff) == 2 && ilen > 0 && ilen <= length - 4) {
+				f.kind = BT_QCA_NVM;
+			}
+		}
+		return f;
 	default:
 		return f;
 	}
+}
+
+/* Walk a type-2 NVM tag array in place: disable SW IBS & set Tag 17 UART baud_code, disable Tag 27 deep sleep. */
+static inline unsigned
+bt_qca_sanitize_nvm_tags_baud(uint8_t *tags, uint32_t length, uint8_t baud_code)
+{
+	uint32_t pos = 0;
+	unsigned changed = 0;
+
+	while (pos <= length && length - pos >= 12u) {
+		uint16_t tag_id = bt_qca_le16(tags + pos);
+		uint16_t tag_len = bt_qca_le16(tags + pos + 2);
+
+		if ((uint32_t)tag_len > length - pos - 12u) {
+			break;
+		}
+		uint8_t *val = tags + pos + 12u;
+
+		if (tag_id == BT_QCA_TAG_HCI && tag_len >= 2u) {
+			uint8_t orig0 = val[0], orig1 = val[1];
+
+			val[0] &= (uint8_t)~0x80u;      /* SW IBS off */
+			val[1] = baud_code;             /* QCA_BAUDRATE_* (0=115200, 0x0e=3M, 0x11=3.2M) */
+			if (val[0] != orig0 || val[1] != orig1) {
+				changed++;
+			}
+		} else if (tag_id == BT_QCA_TAG_DEEP_SLEEP && tag_len >= 1u) {
+			if (val[0] & 0x01u) {
+				val[0] &= (uint8_t)~0x01u;      /* deep sleep off */
+				changed++;
+			}
+		}
+		pos += 12u + (uint32_t)tag_len;
+	}
+	return changed;
+}
+
+/*
+ * Sanitize a mutable TLV NVM buffer (type 2, or type 4 wrapper containing one or more type-2 blocks) for
+ * the requested QCA baud_code without SW IBS or deep sleep. Returns the number of tags modified.
+ */
+static inline unsigned
+bt_qca_sanitize_nvm_baud(uint8_t *data, uint32_t size, uint8_t baud_code)
+{
+	uint32_t word, length;
+
+	if (data == NULL || size < 4u) {
+		return 0;
+	}
+	word = bt_qca_le32(data);
+	length = word >> 8;
+	if (length == 0 || length > size - 4u) {
+		return 0;
+	}
+	if ((word & 0xffu) == 2u) {
+		return bt_qca_sanitize_nvm_tags_baud(data + 4u, length, baud_code);
+	}
+	if ((word & 0xffu) == 4u) {
+		uint32_t pos = 4u, end = 4u + length;
+		unsigned changed = 0;
+
+		while (pos <= end && end - pos >= 4u) {
+			uint32_t inner = bt_qca_le32(data + pos);
+			uint32_t ilen = inner >> 8;
+
+			if (ilen == 0 || ilen > end - pos - 4u) {
+				break;
+			}
+			if ((inner & 0xffu) == 2u) {
+				changed += bt_qca_sanitize_nvm_tags_baud(data + pos + 4u, ilen, baud_code);
+			}
+			pos += 4u + ilen;
+		}
+		return changed;
+	}
+	return 0;
+}
+
+static inline unsigned
+bt_qca_sanitize_nvm(uint8_t *data, uint32_t size)
+{
+	return bt_qca_sanitize_nvm_baud(data, size, 0);
 }
 
 /* How many segments a file of SIZE bytes goes in */
@@ -158,7 +262,13 @@ bt_qca_segment_answer(const uint8_t *event, unsigned n)
 		if (event[2] >= 5 && n >= 8 && event[7] != BT_QCA_TLV_REQUEST) {
 			return 0;
 		}
-		return event[6] == 0 ? 1 : -1;
+		if (event[6] != 0) {
+			return -1;
+		}
+		if (event[2] >= 6 && n >= 9 && event[7] == BT_QCA_TLV_REQUEST) {
+			return event[8] == 0 ? 1 : -1;
+		}
+		return 1;
 	}
 	return 0;
 }

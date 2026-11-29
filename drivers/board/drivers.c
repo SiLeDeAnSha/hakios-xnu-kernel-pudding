@@ -17,8 +17,11 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
+#include <sys/board/camera_sm8850.h>
 #include <sys/board/input.h>
+#include <sys/board/pcie_qcom.h>
 #include <sys/board/sparse.h>
+#include <sys/board/spf_gpr.h>
 #include <sys/board/virtio_blk.h>
 
 #include "board.h"
@@ -142,6 +145,11 @@ hakios_drivers_init(void)
 	if (CONFIG_SPEAKER_AMPS) {
 		hakios_speaker_init();  /* boot-arg speaker_probe=N: a look at the speaker amplifiers */
 	}
+	if (CONFIG_SPEAKER_CS35L43) {
+		if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L43)) {
+			hakios_speaker_cs35l43_init();  /* boot-arg speaker_probe=N: CS35L43 speaker amplifiers */
+		}
+	}
 	if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
 	}
@@ -154,8 +162,18 @@ hakios_drivers_init(void)
 	if (CONFIG_TORCH) {
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
+	if (CONFIG_PCIE_WIFI_WCN786X) {
+		if (hakios_board_has(HAKIOS_HAS_PCIE_WIFI_WCN786X)) {
+			hakios_pcie_qcom_init();  /* boot-arg pcie_wifi=N: SM8850 PCIe0 RC + WCN786x Wi-Fi */
+		}
+	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
+	}
+	if (CONFIG_CAMERA_SM8850) {
+		if (hakios_board_has(HAKIOS_HAS_CAMERA_SM8850)) {
+			hakios_camera_sm8850_init();  /* boot-arg cam8850=N: SM8850 Titan Camera */
+		}
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */

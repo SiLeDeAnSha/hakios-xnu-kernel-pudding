@@ -69,7 +69,12 @@ extern void hakios_backlight_quiesce(void);
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
+extern void hakios_camera_sm8850_quiesce(void);
 extern void hakios_mic_quiesce(void);
+extern void hakios_mic_wcd939x_quiesce(void);
+extern void hakios_speaker_cs35l43_quiesce(void);
+extern void hakios_sound_spf_quiesce(void);
+extern void hakios_pcie_qcom_quiesce(void);
 extern void hakios_bt_uart_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_ufs_close(void);
@@ -605,7 +610,12 @@ loader_return(void)
 	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
 	hakios_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
+	hakios_camera_sm8850_quiesce(); /* SM8850 Titan Camera rails, MCLK, and TPG pipeline down, if active */
+	hakios_speaker_cs35l43_quiesce(); /* CS35L43 speaker amps muted and reset low, if touched */
+	hakios_sound_spf_quiesce();    /* AudioReach SPF speaker path down, if active */
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	hakios_mic_wcd939x_quiesce();  /* WCD939x codec reset low, if touched */
+	hakios_pcie_qcom_quiesce();    /* SM8850 PCIe0 RC + WCN786x link/PHY/rails down, if active */
 	hakios_virtio_net_quiesce();   /* (the emulator's devices reset: they write no more into memory about to be reused) */
 	hakios_virtio_input_quiesce();
 	hakios_virtio_sound_quiesce();

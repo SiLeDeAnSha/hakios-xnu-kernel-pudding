@@ -98,6 +98,12 @@ void hakios_sound_dsp_down(void) { }
 void hakios_sound_quiesce(void) { }
 void hakios_mic_dsp_up(void) { }
 void hakios_mic_dsp_down(void) { }
+void hakios_sound_spf_dsp_up(void) { }
+void hakios_sound_spf_dsp_down(void) { }
+void hakios_sound_spf_quiesce(void) { }
+void hakios_mic_wcd939x_dsp_up(void) { }
+void hakios_mic_wcd939x_dsp_down(void) { }
+void hakios_mic_wcd939x_quiesce(void) { }
 void loader_return(void) { }
 
 #pragma GCC diagnostic ignored "-Wformat"

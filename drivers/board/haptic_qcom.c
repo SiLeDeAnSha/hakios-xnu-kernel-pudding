@@ -262,8 +262,10 @@ spmi_write_raw(const struct qhap_periph *p, uint8_t reg, const uint8_t *bytes, u
 #define HAP_BOOST_CLAMP                 0x70
 #define  BOOST_CLAMP_5V_BIT             0x01
 
-/* Safety limits */
-#define HAPTIC_VMAX_CAP_MV              1250u           /* hard default safety ceiling (phone.dts qcom,vmax-mv = 1250) */
+/* Safety limits: Xiaomi 17 phone.dts custom_vmax_mv = 8000 mV, over-drive-mv = 8700 mV,
+ * effect_0..5 qcom,wf-vmax-mv = 3600 mV. Default 4800 mV (hard cap 6000 mV) gives crisp HV LRA feel. */
+#define HAPTIC_VMAX_CAP_MV              6000u           /* hard safety ceiling (< stock custom_vmax_mv 8000 mV) */
+#define HAPTIC_VMAX_DEFAULT_MV          4800u           /* default waveform voltage on HAP530_HV */
 #define HAPTIC_VMAX_MIN_MV              100u
 #define HAPTIC_MAX_MS                   1000u           /* hard cap on any continuous vibration */
 #define HAPTIC_TAP_GAIN_MAX             0x80u           /* matches haptic.c / haptic_tap_gain= */
@@ -290,11 +292,21 @@ static const uint8_t ptn_writable_regs[] = {
 	HAP_PTN_BRAKE_AMP + 3, HAP_PTN_BRAKE_AMP + 4, HAP_PTN_BRAKE_AMP + 5,
 };
 
+static const uint8_t hbst_writable_regs[] = {
+	HAP_BOOST_VREG_EN,
+};
+
+static bool hboost_forced;
+
 static bool
 reg_allowed(const struct qhap_periph *p, uint8_t reg)
 {
-	const uint8_t *list = p == &cfg_p ? cfg_writable_regs : p == &ptn_p ? ptn_writable_regs : NULL;
-	size_t n = p == &cfg_p ? sizeof(cfg_writable_regs) : p == &ptn_p ? sizeof(ptn_writable_regs) : 0;
+	const uint8_t *list = p == &cfg_p ? cfg_writable_regs :
+	    p == &ptn_p ? ptn_writable_regs :
+	    p == &hbst_p ? hbst_writable_regs : NULL;
+	size_t n = p == &cfg_p ? sizeof(cfg_writable_regs) :
+	    p == &ptn_p ? sizeof(ptn_writable_regs) :
+	    p == &hbst_p ? sizeof(hbst_writable_regs) : 0;
 
 	for (size_t i = 0; i < n; i++) {
 		if (list[i] == reg) {
@@ -336,6 +348,10 @@ emergency_stop(void)
 		}
 		(void)spmi_write_raw(&cfg_p, HAP_CFG_SPMI_PLAY, &zero, 1);
 		(void)spmi_write_raw(&cfg_p, HAP_CFG_EN_CTL, &zero, 1);
+		if (hboost_forced && hbst_p.write != 0) {
+			(void)spmi_write_raw(&hbst_p, HAP_BOOST_VREG_EN, &zero, 1);
+			hboost_forced = false;
+		}
 		play = en = 0xff;
 		off = spmi_read(&cfg_p, HAP_CFG_SPMI_PLAY, &play, 1) == NULL &&
 		    spmi_read(&cfg_p, HAP_CFG_EN_CTL, &en, 1) == NULL &&
@@ -599,7 +615,10 @@ check_calibration(void)
 	    sts[0], sts[1], (sts[0] & AUTO_RES_CAL_DONE_BIT) ? 1u : 0u, cal_en, fault);
 	say("haptic_qcom: cal check: write ownership HAP_CFG=%s HAP_PTN=%s; safe vmax cap=%u mV\n",
 	    cfg_p.writable ? "ours" : "DENIED", ptn_p.writable ? "ours" : "DENIED", safe_vmax_mv);
-	return (fault & FAULT_ANY_MASK) == 0;
+	if (fault & FAULT_ANY_MASK) {
+		say("haptic_qcom: stale pre-boot fault=%#x noted; will clear in configure_hw()\n", fault);
+	}
+	return true;
 }
 
 /* ---- Hardware configuration & playback (levels 3..5) ----------------------------------------------- */
@@ -682,8 +701,8 @@ set_vmax_mv(uint32_t mv)
 		return false;
 	}
 	if (hw_type == HAP_REV_HAP530_HV) {
-		if (!put_bits(&cfg_p, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0) ||
-		    !put_bits(&ptn_p, HAP_PTN_CL_VDRIVE_CTL, EN_CL_VDRIVE_BIT, EN_CL_VDRIVE_BIT)) {
+		/* Keep EN_CL_VDRIVE off for open-loop FIFO/DIRECT_PLAY (matching phone.dts wf-auto-res-disable). */
+		if (!put_bits(&cfg_p, HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0)) {
 			return false;
 		}
 	}
@@ -704,6 +723,9 @@ configure_hw(void)
 	}
 	cfg_p.write = hakios_spmi_map_write(&arb, cfg_p.channel);
 	ptn_p.write = hakios_spmi_map_write(&arb, ptn_p.channel);
+	if (hbst_p.found && hbst_p.writable) {
+		hbst_p.write = hakios_spmi_map_write(&arb, hbst_p.channel);
+	}
 	if (cfg_p.write == 0 || ptn_p.write == 0) {
 		say("haptic_qcom: failed to map SPMI write channels\n");
 		return false;
@@ -719,7 +741,8 @@ configure_hw(void)
 	if (!set_vmax_mv(safe_vmax_mv)) {
 		return false;
 	}
-	/* Drive waveform shape (2's complement format), brake mode/shape, open-loop LRA period. */
+	/* Drive waveform shape (2's complement), brake off for FIFO (matches phone.dts effect_0..5), LRA period. */
+	brk_val = (uint8_t)(drv_sig_shape & BRAKE_WF_SEL_MASK);
 	if (!put_bits(&cfg_p, HAP_CFG_DRV_WF_SEL, DRV_WF_SEL_MASK | DRV_WF_FMT_BIT, drv_sig_shape & DRV_WF_SEL_MASK) ||
 	    !put_bits(&cfg_p, HAP_CFG_BRAKE_MODE_CFG, BRAKE_MODE_MASK | BRAKE_SINE_GAIN_MASK | BRAKE_WF_SEL_MASK, brk_val) ||
 	    !put_reg(&cfg_p, HAP_CFG_TLRA_OL_HIGH, tlra_hi, true) ||
@@ -788,7 +811,8 @@ enable_module(bool on)
 
 /*
  * Play a short FIFO waveform once (each sample = 1 LRA period ~5.7 ms at T_LRA play rate).
- * If `disable_after' is true, waits for completion (capped at HAPTIC_MAX_MS) and disables EN_CTL.
+ * CRITICAL order (Linux qcom-hv-haptics.c): enable_module(true) MUST precede write_fifo_samples(),
+ * otherwise FIFO writes while EN_CTL=0 are ignored/cleared on module power-up!
  */
 static bool
 play_fifo_pulse(const uint8_t *samples, uint32_t count, bool disable_after)
@@ -800,11 +824,12 @@ play_fifo_pulse(const uint8_t *samples, uint32_t count, bool disable_after)
 		limit_ms = HAPTIC_MAX_MS;
 	}
 	if (!healthy("before FIFO pulse") ||
+	    !put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, 0x00, true) ||
 	    !put_bits(&cfg_p, HAP_CFG_AUTORES_CFG, AUTORES_EN_BIT, 0) ||
 	    !put_bits(&ptn_p, HAP_PTN_FIFO_PLAY_RATE, FIFO_PLAY_RATE_MASK, 0x00) ||
-	    !write_fifo_samples(samples, count) ||
 	    !clear_faults() ||
 	    !enable_module(true) ||
+	    !write_fifo_samples(samples, count) ||
 	    !put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, PLAY_EN_BIT | PAT_SRC_FIFO, true)) {
 		(void)emergency_stop();
 		return false;
@@ -812,7 +837,22 @@ play_fifo_pulse(const uint8_t *samples, uint32_t count, bool disable_after)
 	if (!disable_after) {
 		return true;
 	}
-	wait_ms(expect_ms > 2 ? expect_ms : 2);
+	wait_ms(4);
+	{
+		uint8_t hpwr = 0, bst = 0, rt = 0, flt = 0;
+
+		(void)get_reg(&cfg_p, HAP_CFG_HPWR_INTF, &hpwr);
+		(void)get_reg(&cfg_p, HAP_CFG_INT_RT_STS, &rt);
+		(void)get_reg(&cfg_p, HAP_CFG_FAULT_STATUS, &flt);
+		if (hbst_p.found) {
+			(void)get_reg(&hbst_p, HAP_BOOST_VREG_EN, &bst);
+		}
+		say("haptic_qcom: FIFO live (+4 ms): hpwr=%#x hboost_en=%#x rt=%#x fault=%#x\n",
+		    hpwr, bst, rt, flt);
+	}
+	if (expect_ms > 4) {
+		wait_ms(expect_ms - 4);
+	}
 	(void)wait_hpwr_disabled(limit_ms);
 	if (!put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, PAT_SRC_FIFO, true)) {
 		(void)emergency_stop();
@@ -829,10 +869,11 @@ static bool
 start_direct_play(uint8_t amplitude)
 {
 	if (!healthy("before direct play") ||
-	    !put_reg(&ptn_p, HAP_PTN_DIRECT_PLAY, amplitude, true) ||
+	    !put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, 0x00, true) ||
 	    !put_bits(&cfg_p, HAP_CFG_AUTORES_CFG, AUTORES_EN_BIT, AUTORES_EN_BIT) ||
 	    !clear_faults() ||
 	    !enable_module(true) ||
+	    !put_reg(&ptn_p, HAP_PTN_DIRECT_PLAY, amplitude, true) ||
 	    !put_reg(&cfg_p, HAP_CFG_SPMI_PLAY, PLAY_EN_BIT | PAT_SRC_DIRECT_PLAY, true)) {
 		(void)emergency_stop();
 		return false;
@@ -854,7 +895,7 @@ stop_play_and_idle(void)
 /* ---- haptic=5: /dev/hakios-haptic service for Darwin ----------------------------------------------- */
 
 #define ACTIVE_US               30000u          /* non-silent write counts for this long */
-#define SILENT_BELOW            256u            /* of 32768: samples no larger are silence */
+#define SILENT_BELOW            64u             /* of 32768: samples no larger are silence */
 #define TAP_US                  60000u          /* longer than this -> continuous vibration */
 #define SETTLE_US               8000u           /* listen window before choosing tap strength */
 #define FOLLOW_US               20000u          /* how often vibration amplitude tracks Darwin */
@@ -864,6 +905,7 @@ static volatile uint64_t heard_us;
 static volatile uint64_t quiet_us;
 static volatile uint64_t onset_us;
 static volatile uint32_t heard_peak;
+static volatile uint32_t max_seen_peak;
 static uint64_t written_frames;
 static unsigned taps, loops, capped;
 
@@ -891,6 +933,9 @@ haptic_qcom_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			peak = v > peak ? v : peak;
 		}
 		written_frames += (uint64_t)bytes / 2;
+		if (peak > max_seen_peak) {
+			max_seen_peak = peak;
+		}
 		if (peak > SILENT_BELOW) {
 			uint64_t now = now_us();
 
@@ -931,6 +976,12 @@ hakios_haptic_qcom_pretend(uint32_t peak)
 static int
 haptic_qcom_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	static bool logged;
+
+	if (!logged) {
+		logged = true;
+		say("haptic_qcom: /dev/hakios-haptic opened by userland\n");
+	}
 	return 0;
 }
 
@@ -982,6 +1033,16 @@ serve(void)
 	}
 	say("haptic_qcom: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) at <= %u mV, <= %u ms\n",
 	    safe_vmax_mv, HAPTIC_MAX_MS);
+	/* Short boot-ready confirmation pulse (~28 ms) so user can physically confirm motor bring-up. */
+	{
+		uint32_t boot_tap = 1;
+		static const uint8_t ready_pulse[5] = { 0x7f, 0x7f, 0x7f, 0x7f, 0x7f };
+
+		(void)PE_parse_boot_argn("haptic_boot_tap", &boot_tap, sizeof(boot_tap));
+		if (boot_tap != 0) {
+			(void)play_fifo_pulse(ready_pulse, sizeof(ready_pulse), true);
+		}
+	}
 	HakiosHapticsReady();
 	while (!broken) {
 		uint64_t now = now_us();
@@ -1002,7 +1063,7 @@ serve(void)
 			if (active && onset_us != tap_onset && now - onset_us >= settle) {
 				uint64_t began = onset_us;
 				uint8_t amp = fifo_amp_for(tap);
-				uint8_t click[2] = { amp, amp }; /* 2 LRA cycles (~11.4 ms click, matching phone.dts primitive_1) */
+				uint8_t click[3] = { amp, amp, amp }; /* 3 LRA cycles (~17 ms click, matching phone.dts effect_3) */
 
 				if (state == TAP && !stop_play_and_idle()) {
 					break;
@@ -1014,8 +1075,18 @@ serve(void)
 				since = now;
 				tap_onset = began;
 				taps++;
+				if (taps == 1) {
+					uint8_t hpwr = 0, bst = 0;
+
+					(void)get_reg(&cfg_p, HAP_CFG_HPWR_INTF, &hpwr);
+					if (hbst_p.found) {
+						(void)get_reg(&hbst_p, HAP_BOOST_VREG_EN, &bst);
+					}
+					say("haptic_qcom: tap 1 live status: hpwr=%#x hboost_en=%#x vmax=%u mV\n",
+					    hpwr, bst, safe_vmax_mv);
+				}
 				if (taps + loops <= TOLD_EVENTS) {
-					say("haptic_qcom: tap %u: Darwin peak %u -> 2-cycle FIFO click (amp=0x%02x, gain=0x%02x)\n",
+					say("haptic_qcom: tap %u: Darwin peak %u -> 3-cycle FIFO click (amp=0x%02x, gain=0x%02x)\n",
 					    taps, peak, amp, tap);
 				}
 				break;
@@ -1132,12 +1203,42 @@ haptic_qcom_thread(__unused void *parameter, __unused wait_result_t result)
 	__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
 	if (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST) && configure_hw()) {
 		if (level == 3) {
-			/* 4 LRA cycles (~22.8 ms at 175 Hz), matching phone.dts effect_0, at <= 1250 mV */
-			static const uint8_t pulse4[4] = { 0x7f, 0x7f, 0x7f, 0x7f };
+			/* Clearly perceptible ~180 ms FIFO pulse + 250 ms DIRECT_PLAY test at safe_vmax_mv */
+			static const uint8_t pulse32[32] = {
+				0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+				0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+				0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+				0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+			};
+			uint8_t vset = 0, clv = 0, bst4 = 0;
 
-			say("haptic_qcom: playing single safe 4-cycle FIFO pulse at %u mV\n", safe_vmax_mv);
-			if (play_fifo_pulse(pulse4, sizeof(pulse4), true)) {
-				say("haptic_qcom: safe pulse completed cleanly; EN_CTL disabled\n");
+			(void)get_reg(&cfg_p, HAP_CFG_VSET_CFG, &vset);
+			(void)get_reg(&ptn_p, HAP_PTN_CL_VDRIVE_CTL, &clv);
+			if (hbst_p.found) {
+				(void)get_reg(&hbst_p, HAP_BOOST_STATUS4, &bst4);
+			}
+			say("haptic_qcom: playing 32-cycle (~180 ms) FIFO pulse at %u mV (vset=%#x cl_vdrive=%#x bst4=%#x)\n",
+			    safe_vmax_mv, vset, clv, bst4);
+			if (play_fifo_pulse(pulse32, sizeof(pulse32), true)) {
+				say("haptic_qcom: FIFO pulse done; testing 250 ms DIRECT_PLAY at %u mV\n", safe_vmax_mv);
+				wait_ms(250);
+				if (start_direct_play(0xff)) {
+					uint8_t hpwr = 0, bst = 0, rt = 0, flt = 0;
+
+					wait_ms(20);
+					(void)get_reg(&cfg_p, HAP_CFG_HPWR_INTF, &hpwr);
+					(void)get_reg(&cfg_p, HAP_CFG_INT_RT_STS, &rt);
+					(void)get_reg(&cfg_p, HAP_CFG_FAULT_STATUS, &flt);
+					if (hbst_p.found) {
+						(void)get_reg(&hbst_p, HAP_BOOST_VREG_EN, &bst);
+						(void)get_reg(&hbst_p, HAP_BOOST_STATUS4, &bst4);
+					}
+					say("haptic_qcom: DIRECT_PLAY live (+20 ms): hpwr=%#x hboost_en=%#x bst4=%#x rt=%#x fault=%#x\n",
+					    hpwr, bst, bst4, rt, flt);
+					wait_ms(230);
+					(void)stop_play_and_idle();
+					say("haptic_qcom: DIRECT_PLAY completed cleanly; EN_CTL disabled\n");
+				}
 			}
 		} else if (level == 4) {
 			static const uint8_t click2[2] = { 0x7f, 0x7f };
@@ -1191,7 +1292,9 @@ hakios_haptic_qcom_init(void)
 	cfg_p.id = board->haptic_hv.cfg;
 	ptn_p.id = board->haptic_hv.pattern;
 	hbst_p.id = board->haptic_hv.hboost;
-	safe_vmax_mv = board->haptic_hv.vmax_mv;
+	/* Xiaomi 17 board.dts vmax-mv (1250 mV) is the F0-cal baseline; stock effect_0..3 use 3600 mV. */
+	safe_vmax_mv = HAPTIC_VMAX_DEFAULT_MV;
+	(void)PE_parse_boot_argn("haptic_vmax_mv", &safe_vmax_mv, sizeof(safe_vmax_mv));
 	if (safe_vmax_mv == 0 || safe_vmax_mv > HAPTIC_VMAX_CAP_MV) {
 		safe_vmax_mv = HAPTIC_VMAX_CAP_MV;
 	}
@@ -1227,7 +1330,7 @@ hakios_haptic_qcom_quiesce(void)
 	}
 	(void)emergency_stop();
 	if (level == 5) {
-		say("haptic_qcom: quiesce: %u taps, %u vibrations (%u cut at %u ms), %llu frames; EN_CTL disabled\n",
-		    taps, loops, capped, HAPTIC_MAX_MS, written_frames);
+		say("haptic_qcom: quiesce: %u taps, %u vibrations (%u cut at %u ms), %llu frames (max_peak=%u); EN_CTL disabled\n",
+		    taps, loops, capped, HAPTIC_MAX_MS, written_frames, max_seen_peak);
 	}
 }

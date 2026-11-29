@@ -67,6 +67,7 @@
 #include "kernel.h"
 #include "cache.h"
 #include "mmio.h"
+#include "smmu.h"
 #include "ufshc.h"
 #include "log.h"
 
@@ -97,9 +98,11 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+#define UFSHC_MCQ_CFG       0x300               /* UFSHCI 4.0+ MCQ configuration (bit 0: MCQ enabled) */
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
 #define CAP_64AS            (1u << 24)
+#define CAP_MCQS            (1u << 30)          /* UFSHCI 4.0+ Multi-Circular Queue support */
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
@@ -131,6 +134,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define BLOCK               4096u               /* the logical block size of every unit here */
 
 #define TIMEOUT_MS          10000
+#define STANDALONE_TIMEOUT_MS 1500
 
 struct hc_cmd {
 	uint8_t upiu[32];
@@ -165,6 +169,16 @@ static bool hc_lost;                            /* this kernel's list was not se
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
 static bool hc_usable;
+static bool hc_standalone;                      /* standalone read-only mode (no loader ufs_shared_pa=) */
+static bool hc_standalone_lowdma;               /* slot buffers in non-cacheable lowdma: volatile copy only */
+static volatile uint32_t hc_standalone_take_back, hc_standalone_list_in, hc_standalone_cnr;
+static uint32_t hc_standalone_sw_in, hc_standalone_sw_out;
+static vm_offset_t hc_gcc;                      /* SM8850 GCC mapping for standalone clock/GDSC guard */
+static vm_offset_t hc_smmu;                     /* SM8850 APPS SMMU mapping for standalone SID 0x60 guard */
+static bool hc_gcc_uncollapsed;                 /* we cleared SW_COLLAPSE on gcc_ufs_phy_gdsc */
+static uint32_t hc_gcc_cbcr_added;              /* bitmask of SM8850 UFS CBCRs we enabled */
+static bool hc_smmu_installed;                  /* we installed temporary bypass SMR for SID 0x60 */
+static uint32_t hc_smmu_slot;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
@@ -615,9 +629,15 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
 		lck_mtx_unlock(&hc_lock);
 		hc_poller_rounds++;
 		/* until one of them is done, or another waiter comes */
-		while (((db = hc_read(UFSHC_UTRLDBR)) & waiting) == waiting && hc_waiting == waiting) {
+		while (!hc_dead && !hc_closed && ((db = hc_read(UFSHC_UTRLDBR)) & waiting) == waiting && hc_waiting == waiting) {
 			hc_poller_polls++;
 			__builtin_arm_yield();
+		}
+		if (hc_dead || hc_closed) {
+			lck_mtx_lock(&hc_lock);
+			hc_waiting = 0;
+			lck_mtx_unlock(&hc_lock);
+			continue;
 		}
 		done = waiting & ~db;
 		if (done != 0) {
@@ -647,7 +667,8 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 		__builtin_arm_yield();
 	}
 	if (hc_read(UFSHC_UTRLDBR) & bit) {
-		struct timespec second = { 1, 0 };
+		uint32_t timeout_ms = hc_standalone ? STANDALONE_TIMEOUT_MS : TIMEOUT_MS;
+		struct timespec tick = hc_standalone ? (struct timespec){ 0, 200 * 1000 * 1000 } : (struct timespec){ 1, 0 };
 
 		lck_mtx_lock(&hc_lock);
 		hc_sleeps++;
@@ -656,14 +677,29 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 			wakeup((void *)&hc_waiting);
 		}
 		while ((hc_done & bit) == 0) {
-			(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &second);
+			uint32_t is_now, sgfsr = 0;
+
+			(void)msleep(s, &hc_lock, PRIBIO, "ufshc-io", &tick);
 			us = hc_us_since(started);
-			if ((hc_done & bit) == 0 && us > TIMEOUT_MS * 1000ULL) {
+			is_now = hc_standalone ? hc_read(UFSHC_IS) : 0;
+			if (hc_standalone && hc_smmu != 0) {
+				sgfsr = rd(hc_smmu + SMMU_SGFSR);
+			}
+			if ((hc_done & bit) == 0 && (is_now & IS_FATAL) != 0) {
 				hc_waiting &= ~bit;
 				lck_mtx_unlock(&hc_lock);
-				hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
-				    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
-				    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));
+				hc_say("ufs: native: slot %u (%s) fatal IS %08x after %llu ms (doorbell %08x, HCS %08x, SMMU SGFSR %08x): "
+				    "this path is off from now on\n", s->number, what, is_now, us / 1000, hc_read(UFSHC_UTRLDBR),
+				    hc_read(UFSHC_HCS), sgfsr);
+				hc_off();
+				return EIO;
+			}
+			if ((hc_done & bit) == 0 && us > timeout_ms * 1000ULL) {
+				hc_waiting &= ~bit;
+				lck_mtx_unlock(&hc_lock);
+				hc_say("ufs: native: slot %u (%s) not done in %u ms (doorbell %08x, IS %08x, HCS %08x, SMMU SGFSR %08x): "
+				    "this path is off from now on\n", s->number, what, timeout_ms, hc_read(UFSHC_UTRLDBR),
+				    hc_read(UFSHC_IS), hc_read(UFSHC_HCS), sgfsr);
 				hc_off();
 				return ETIMEDOUT;
 			}
@@ -797,7 +833,9 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			}
 			hc_make_read(&c, lun, (uint8_t)s->number, (uint32_t)first, (uint32_t)blocks);
 			/* nothing of the buffer is left in a cache to be written back over what the controller writes */
-			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
+			if (!hc_standalone_lowdma) {
+				FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
+			}
 			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
 			if (e == 0) {
 				e = hc_ring(s);
@@ -831,11 +869,30 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			snprintf(what, sizeof(what), "LUN %u, blocks %u..%u", lun, e->lba, e->lba + e->blocks - 1);
 			r = hc_complete(e->slot, what, false);
 			if (r == 0) {
-				FlushPoC_DcacheRegion((vm_offset_t)e->slot->data, (size_t)e->blocks * BLOCK);
+				if (!hc_standalone_lowdma) {
+					FlushPoC_DcacheRegion((vm_offset_t)e->slot->data, (size_t)e->blocks * BLOCK);
+				}
 				os_atomic_inc(&hc_requests, relaxed);
 				os_atomic_add(&hc_bytes, (uint64_t)e->blocks * BLOCK, relaxed);
 				if (error == 0) {
-					memcpy(e->to, e->slot->data + e->skip, e->take);
+					if (hc_standalone_lowdma) {
+						volatile const uint8_t *src = (volatile const uint8_t *)(e->slot->data + e->skip);
+						uint8_t *dst_p = e->to;
+						uint32_t i = 0;
+
+						if (((uintptr_t)src & 7) == 0) {
+							for (; i + 8 <= e->take; i += 8) {
+								uint64_t w = *(volatile const uint64_t *)(uintptr_t)(src + i);
+
+								memcpy(dst_p + i, &w, 8);
+							}
+						}
+						for (; i < e->take; i++) {
+							dst_p[i] = src[i];
+						}
+					} else {
+						memcpy(e->to, e->slot->data + e->skip, e->take);
+					}
 				}
 			} else if (error == 0) {
 				error = r;
@@ -997,7 +1054,7 @@ ufshc_switch_in(bool prove)
 		no = "the loader has taken the controller back";
 	} else if (hc_retired & (1u << SLOT_PROOF)) {
 		no = "the proof's slot was cleared once, and its command may yet come back";
-	} else {
+	} else if (!hc_standalone) {
 		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
 	}
 	lo = hc_read(UFSHC_UTRLBA);
@@ -1169,6 +1226,8 @@ ufshc_report(const char *when)
  * What the controller looks like as UEFI left it, and whether this kernel may put a list of its
  * own in (only == true: say so and do not use it).
  */
+static bool ufshc_probe_standalone(uint64_t hc_pa, bool only);
+
 bool
 ufshc_probe(const struct ufshc_loader *loader, bool only)
 {
@@ -1179,6 +1238,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	const char *no = NULL;
 	vm_offset_t area;
 
+	if (loader->hc_pa != 0 && loader->area_pa == 0 && loader->slots == 0) {
+		return ufshc_probe_standalone(loader->hc_pa, only);
+	}
 	if (!hc_whitelist_selftest()) {
 		return false;
 	}
@@ -1244,8 +1306,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no device present or the transfer list not ready";
 	} else if ((rsr & 1) == 0) {
 		no = "the transfer list is not running";
-	} else if (ver < 0x200 || ver >= 0x400) {
-		no = "a controller version other than 2.x or 3.x";
+	} else if (ver < 0x200 || ver >= 0x500) {
+		no = "a controller version other than 2.x, 3.x or 4.x";
 	} else if (CAP_NUTRS(cap) < SLOTS) {
 		no = "fewer than 32 slots";
 	} else if ((cap & CAP_64AS) == 0) {
@@ -1338,6 +1400,475 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 }
 
 /*
+ * Standalone strictly-read-only UFSHC probe when UEFI omitted Block I/O handles (no ufs_shared_pa=).
+ * Uses the board's platform.ufs controller as UEFI left it in legacy UTRL mode, carves a 384 KB
+ * read-only UTRL/UCD/buffer region from lowdma= [2.5 MB .. 2.875 MB) (or kmem_alloc_contig fallback),
+ * enforces the identical read-only SCSI whitelist, and restores UEFI's UTRLBA/UTRLBAU on quiesce.
+ */
+#define UFSHC_LOWDMA_AREA_OFF   0x280000u       /* 128 KB UTRL (1 KB) + 32 * 2 KB UCD */
+#define UFSHC_LOWDMA_DATA_OFF   0x2a0000u       /* 4 * 64 KB slot data buffers = 256 KB */
+#define UFSHC_STANDALONE_SLOTS  4u
+#define UFSHC_STANDALONE_BUFSZ  (64u << 10)
+#define UFSHC_STANDALONE_UCD_OFF 1024u
+#define UFSHC_STANDALONE_UCD_SZ  2048u
+#define UFSHC_STANDALONE_AREA_SZ (UFSHC_STANDALONE_UCD_OFF + SLOTS * UFSHC_STANDALONE_UCD_SZ)
+
+/* SM8850 (pudding/canoe) GCC UFS_PHY GDSC & CBCR offsets (verified from gcc-canoe.ko) and APPS SMMU SID 0x60 */
+#define UFSHC_SM8850_PHYS               0x01d84000ULL
+#define UFSHC_SM8850_GCC_PHYS           0x00100000ULL
+#define UFSHC_SM8850_GCC_SIZE           0x00100000ULL
+#define UFSHC_SM8850_UFS_PHY_GDSC       0x77004u        /* gcc_ufs_phy_gdsc */
+#define UFSHC_SM8850_UFS_PHY_CFG_GDSCR  0x77008u        /* gcc_ufs_phy_gdsc cfg_gdscr */
+#define UFSHC_SM8850_UFS_MEM_PHY_GDSC   0x9e000u        /* gcc_ufs_mem_phy_gdsc */
+#define UFSHC_SM8850_UFS_AXI_CBCR       0x77018u        /* gcc_ufs_phy_axi_clk */
+#define UFSHC_SM8850_UFS_AHB_CBCR       0x77028u        /* gcc_ufs_phy_ahb_clk (iface_clk) */
+#define UFSHC_SM8850_UFS_AXI_RCG        0x77034u        /* gcc_ufs_phy_axi_clk_src */
+#define UFSHC_SM8850_UFS_UNIPRO_CBCR    0x7706cu        /* gcc_ufs_phy_unipro_core_clk */
+#define UFSHC_SM8850_UFS_ICE_CBCR       0x7707cu        /* gcc_ufs_phy_ice_core_clk */
+#define UFSHC_SM8850_UFS_ICE_RCG        0x7708cu        /* gcc_ufs_phy_ice_core_clk_src */
+#define UFSHC_SM8850_UFS_UNIPRO_RCG     0x770a4u        /* gcc_ufs_phy_unipro_core_clk_src */
+#define UFSHC_SM8850_UFS_PHY_AUX_CBCR   0x770bcu        /* gcc_ufs_phy_phy_aux_clk */
+#define UFSHC_SM8850_AGGRE_UFS_AXI_CBCR 0x770f0u        /* gcc_aggre_ufs_phy_axi_clk */
+#define UFSHC_GCC_GDSC_SW_COLLAPSE      (1u << 0)
+#define UFSHC_GCC_GDSC_PWR_ON           (1u << 31)
+#define UFSHC_GCC_CBCR_ENABLE           (1u << 0)
+#define UFSHC_GCC_CBCR_CLK_OFF          (1u << 31)
+
+#define UFSHC_SM8850_SMMU_PHYS          0x15000000ULL
+#define UFSHC_SM8850_SMMU_SIZE          0x00100000ULL
+#define UFSHC_SM8850_UFS_SID            0x60u
+
+static const uint32_t hc_sm8850_cbcrs[6] = {
+	UFSHC_SM8850_UFS_AHB_CBCR,      /* 0: iface_clk (required for MMIO) */
+	UFSHC_SM8850_UFS_AXI_CBCR,      /* 1: core_clk */
+	UFSHC_SM8850_AGGRE_UFS_AXI_CBCR,/* 2: bus_aggr_clk */
+	UFSHC_SM8850_UFS_UNIPRO_CBCR,   /* 3: core_clk_unipro */
+	UFSHC_SM8850_UFS_ICE_CBCR,      /* 4: core_clk_ice */
+	UFSHC_SM8850_UFS_PHY_AUX_CBCR,  /* 5: phy_aux */
+};
+
+static void
+hc_sm8850_standalone_cleanup(void)
+{
+	if (hc_smmu_installed && hc_smmu != 0) {
+		wr(hc_smmu + SMMU_SMR(hc_smmu_slot), 0u);
+		wr(hc_smmu + SMMU_S2CR(hc_smmu_slot), 0u);
+		hakios_barrier();
+		hc_smmu_installed = false;
+	}
+	if (hc_gcc != 0) {
+		for (int i = 5; i >= 0; i--) {
+			if (hc_gcc_cbcr_added & (1u << i)) {
+				uint32_t v = rd(hc_gcc + hc_sm8850_cbcrs[i]);
+
+				wr(hc_gcc + hc_sm8850_cbcrs[i], v & ~UFSHC_GCC_CBCR_ENABLE);
+			}
+		}
+		hc_gcc_cbcr_added = 0;
+		if (hc_gcc_uncollapsed) {
+			uint32_t v = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC);
+
+			wr(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC, v | UFSHC_GCC_GDSC_SW_COLLAPSE);
+			hc_gcc_uncollapsed = false;
+		}
+		hakios_barrier();
+	}
+}
+
+/*
+ * Check (and when allow_enable is true, safely bring up) SM8850 GCC UFS_PHY GDSC + CBCR clocks
+ * BEFORE touching 0x01d84000 so a gated UFS bus can never stall AHB and trip TZ WDT.
+ */
+static bool
+hc_sm8850_gcc_ready(bool allow_enable)
+{
+	uint32_t gdsc, cfg, mem_gdsc, c[6];
+	bool pwr_on, changed = false;
+
+	if (hc_gcc == 0) {
+		hc_gcc = ml_io_map((vm_offset_t)UFSHC_SM8850_GCC_PHYS, (vm_size_t)UFSHC_SM8850_GCC_SIZE);
+		if (hc_gcc == 0) {
+			hc_say("ufs: native standalone: could not map SM8850 GCC at %llx\n", UFSHC_SM8850_GCC_PHYS);
+			return false;
+		}
+	}
+	gdsc = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC);
+	cfg = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_CFG_GDSCR);
+	mem_gdsc = rd(hc_gcc + UFSHC_SM8850_UFS_MEM_PHY_GDSC);
+	for (unsigned i = 0; i < 6; i++) {
+		c[i] = rd(hc_gcc + hc_sm8850_cbcrs[i]);
+	}
+	hc_say("ufs: native standalone: GCC pre: gdsc=%08x cfg=%08x mem_gdsc=%08x ahb=%08x axi=%08x aggre=%08x "
+	    "unipro=%08x ice=%08x aux=%08x\n", gdsc, cfg, mem_gdsc, c[0], c[1], c[2], c[3], c[4], c[5]);
+	hc_say("ufs: native standalone: GCC RCGs: axi=%08x/%08x unipro=%08x/%08x ice=%08x/%08x\n",
+	    rd(hc_gcc + UFSHC_SM8850_UFS_AXI_RCG), rd(hc_gcc + UFSHC_SM8850_UFS_AXI_RCG + 4u),
+	    rd(hc_gcc + UFSHC_SM8850_UFS_UNIPRO_RCG), rd(hc_gcc + UFSHC_SM8850_UFS_UNIPRO_RCG + 4u),
+	    rd(hc_gcc + UFSHC_SM8850_UFS_ICE_RCG), rd(hc_gcc + UFSHC_SM8850_UFS_ICE_RCG + 4u));
+
+	pwr_on = ((gdsc | cfg) & UFSHC_GCC_GDSC_PWR_ON) != 0u;
+	if (!allow_enable) {
+		if (!pwr_on || (c[0] & UFSHC_GCC_CBCR_CLK_OFF) != 0u || (c[1] & UFSHC_GCC_CBCR_CLK_OFF) != 0u) {
+			hc_say("ufs: native standalone: GCC UFS_PHY GDSC/clocks halted — skipping 0x01d84000 MMIO to prevent bus hang\n");
+			return false;
+		}
+		return true;
+	}
+
+	if (!pwr_on || (gdsc & UFSHC_GCC_GDSC_SW_COLLAPSE) != 0u) {
+		uint64_t t = mach_absolute_time();
+
+		if ((gdsc & UFSHC_GCC_GDSC_SW_COLLAPSE) != 0u) {
+			wr(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC, gdsc & ~UFSHC_GCC_GDSC_SW_COLLAPSE);
+			hakios_barrier();
+			hc_gcc_uncollapsed = true;
+			changed = true;
+		}
+		while ((((gdsc = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC)) |
+		    (cfg = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_CFG_GDSCR))) & UFSHC_GCC_GDSC_PWR_ON) == 0u &&
+		    hc_us_since(t) < 10000u) {
+			__builtin_arm_yield();
+		}
+	}
+	for (unsigned i = 0; i < 6; i++) {
+		if ((c[i] & UFSHC_GCC_CBCR_CLK_OFF) != 0u) {
+			uint64_t t = mach_absolute_time();
+
+			if ((c[i] & UFSHC_GCC_CBCR_ENABLE) == 0u) {
+				wr(hc_gcc + hc_sm8850_cbcrs[i], c[i] | UFSHC_GCC_CBCR_ENABLE);
+				hakios_barrier();
+				hc_gcc_cbcr_added |= (1u << i);
+				changed = true;
+			}
+			while (((c[i] = rd(hc_gcc + hc_sm8850_cbcrs[i])) & UFSHC_GCC_CBCR_CLK_OFF) != 0u &&
+			    hc_us_since(t) < 10000u) {
+				__builtin_arm_yield();
+			}
+		}
+	}
+	if (changed) {
+		gdsc = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_GDSC);
+		cfg = rd(hc_gcc + UFSHC_SM8850_UFS_PHY_CFG_GDSCR);
+		for (unsigned i = 0; i < 6; i++) {
+			c[i] = rd(hc_gcc + hc_sm8850_cbcrs[i]);
+		}
+		hc_say("ufs: native standalone: GCC post: gdsc=%08x cfg=%08x ahb=%08x axi=%08x aggre=%08x "
+		    "unipro=%08x ice=%08x aux=%08x\n", gdsc, cfg, c[0], c[1], c[2], c[3], c[4], c[5]);
+	}
+	pwr_on = ((gdsc | cfg) & UFSHC_GCC_GDSC_PWR_ON) != 0u;
+	if (!pwr_on || (c[0] & UFSHC_GCC_CBCR_CLK_OFF) != 0u || (c[1] & UFSHC_GCC_CBCR_CLK_OFF) != 0u ||
+	    (c[2] & UFSHC_GCC_CBCR_CLK_OFF) != 0u) {
+		hc_say("ufs: native standalone: GCC UFS prerequisites still OFF (pwr_on=%u ahb=%08x axi=%08x aggre=%08x) — "
+		    "aborting before 0x01d84000 MMIO\n", pwr_on ? 1u : 0u, c[0], c[1], c[2]);
+		hc_sm8850_standalone_cleanup();
+		return false;
+	}
+	return true;
+}
+
+static bool
+hc_sm8850_smmu_check(bool allow_install)
+{
+	uint32_t scr0, idr0, idr1, sgfsr, sgfsynr1, count, banks, pages;
+	int match_slot = -1;
+	uint32_t match_s2cr = 0, match_cb_sctlr = 0;
+	uint32_t free_slot = ~0u;
+
+	if (hc_smmu == 0) {
+		hc_smmu = ml_io_map((vm_offset_t)UFSHC_SM8850_SMMU_PHYS, (vm_size_t)UFSHC_SM8850_SMMU_SIZE);
+		if (hc_smmu == 0) {
+			hc_say("ufs: native standalone: could not map APPS SMMU at %llx\n", UFSHC_SM8850_SMMU_PHYS);
+			return !allow_install;
+		}
+	}
+	scr0 = rd(hc_smmu + SMMU_SCR0);
+	idr0 = rd(hc_smmu + SMMU_IDR0);
+	idr1 = rd(hc_smmu + SMMU_IDR1);
+	sgfsr = rd(hc_smmu + SMMU_SGFSR);
+	sgfsynr1 = rd(hc_smmu + SMMU_SGFSYNR1);
+	count = (idr0 & 0xffu) < 128u ? (idr0 & 0xffu) : 128u;
+	banks = idr1 & 0xffu;
+	pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t smr = rd(hc_smmu + SMMU_SMR(i));
+
+		if ((smr & (1u << 31)) == 0u) {
+			if (free_slot == ~0u) {
+				free_slot = i;
+			}
+			continue;
+		}
+		uint32_t mask = (smr >> 16) & 0x7fffu;
+
+		if (((smr ^ UFSHC_SM8850_UFS_SID) & 0x7fffu & ~mask) == 0u) {
+			match_slot = (int)i;
+			match_s2cr = rd(hc_smmu + SMMU_S2CR(i));
+			if (((match_s2cr >> 16) & 3u) == 0u && (idr1 >> 31) == 0u && pages <= 128u &&
+			    (match_s2cr & 0xffu) < banks) {
+				uint32_t cb = (pages + (match_s2cr & 0xffu)) * 0x1000u;
+
+				match_cb_sctlr = rd(hc_smmu + cb + SMMU_CB_SCTLR);
+			}
+			break;
+		}
+	}
+	hc_say("ufs: native standalone: SMMU SCR0=%08x IDR0=%08x IDR1=%08x SGFSR=%08x(%08x) SID 0x%x slot=%d s2cr=%08x cb_sctlr=%08x\n",
+	    scr0, idr0, idr1, sgfsr, sgfsynr1, UFSHC_SM8850_UFS_SID, match_slot, match_s2cr, match_cb_sctlr);
+	if (!allow_install) {
+		return true;
+	}
+	if ((scr0 & 1u) != 0u) {
+		return true;    /* CLIENTPD=1: whole SMMU bypassed */
+	}
+	if (match_slot >= 0) {
+		uint32_t type = (match_s2cr >> 16) & 3u;
+
+		if (type == 1u || (type == 0u && (match_cb_sctlr & 1u) == 0u)) {
+			return true;
+		}
+		hc_say("ufs: native standalone: SMMU SID 0x%x is translating/faulting (slot=%d s2cr=%08x cb_sctlr=%08x) — refusing DMA\n",
+		    UFSHC_SM8850_UFS_SID, match_slot, match_s2cr, match_cb_sctlr);
+		return false;
+	}
+	if ((scr0 & (1u << 10)) == 0u) {
+		return true;    /* USFCFG=0: unmatched streams bypass */
+	}
+	if (free_slot == ~0u || (idr1 >> 31) != 0u || banks < 2u || pages > 128u) {
+		hc_say("ufs: native standalone: SMMU USFCFG=1 and no free SMR slot for SID 0x%x\n", UFSHC_SM8850_UFS_SID);
+		return false;
+	}
+	{
+		uint32_t bank = banks - 1u;
+		uint32_t cb = (pages + bank) * 0x1000u;
+
+		if ((rd(hc_smmu + cb + SMMU_CB_SCTLR) & 1u) != 0u) {
+			hc_say("ufs: native standalone: SMMU last bank %u is busy (sctlr=%08x)\n", bank, rd(hc_smmu + cb + SMMU_CB_SCTLR));
+			return false;
+		}
+		if (rd(hc_smmu + 0x1000u + SMMU_CBAR(bank)) != 0x10000u ||
+		    rd(hc_smmu + 0x1000u + SMMU_CBA2R(bank)) != SMMU_CBA2R_64_BIT) {
+			wr(hc_smmu + cb + SMMU_CB_SCTLR, 0u);
+			wr(hc_smmu + 0x1000u + SMMU_CBA2R(bank), SMMU_CBA2R_64_BIT);
+			wr(hc_smmu + 0x1000u + SMMU_CBAR(bank), 0x10000u);
+		}
+		wr(hc_smmu + SMMU_S2CR(free_slot), bank);
+		wr(hc_smmu + SMMU_SMR(free_slot), (1u << 31) | UFSHC_SM8850_UFS_SID);
+		hakios_barrier();
+		if (rd(hc_smmu + SMMU_SMR(free_slot)) != ((1u << 31) | UFSHC_SM8850_UFS_SID)) {
+			hc_say("ufs: native standalone: SMMU rejected SMR write for SID 0x%x\n", UFSHC_SM8850_UFS_SID);
+			return false;
+		}
+		hc_smmu_installed = true;
+		hc_smmu_slot = free_slot;
+		hc_say("ufs: native standalone: SMMU SID 0x%x pass-through installed (slot=%u bank=%u)\n",
+		    UFSHC_SM8850_UFS_SID, free_slot, bank);
+	}
+	return true;
+}
+
+static bool
+ufshc_probe_standalone(uint64_t hc_pa, bool only)
+{
+	uint32_t cap, ver, hcs, hce, is, ie, iacr, ahit, base, baseu, db, rsr, cnr, tm_base, tm_baseu, tm_db, tm_rsr;
+	uint32_t mcq_cfg = 0;
+	const char *no = NULL;
+	uint64_t low_pa = 0, low_mb = 0, area_pa = 0;
+	vm_offset_t area = 0, data_va = 0;
+	uint64_t data_pa_base = 0;
+
+	if (!hc_whitelist_selftest()) {
+		return false;
+	}
+	if (hc_pa == 0 || (hc_pa & 0xfff)) {
+		hc_say("ufs: native standalone: invalid controller address %llx\n", hc_pa);
+		return false;
+	}
+	if (hc_pa == UFSHC_SM8850_PHYS) {
+		bool gcc_ok = hc_sm8850_gcc_ready(!only);
+
+		if (only) {
+			(void)hc_sm8850_smmu_check(false);
+		}
+		if (!gcc_ok) {
+			return false;
+		}
+		if (!only && !hc_sm8850_smmu_check(true)) {
+			hc_sm8850_standalone_cleanup();
+			return false;
+		}
+	}
+	hc_at = hc_pa;
+	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	if (hc == 0) {
+		hc_say("ufs: native standalone: could not map controller at %llx\n", UFSHC_PHYS);
+		hc_sm8850_standalone_cleanup();
+		return false;
+	}
+	cap = hc_read(UFSHC_CAP);
+	ver = hc_read(UFSHC_VER);
+	hcs = hc_read(UFSHC_HCS);
+	hce = hc_read(UFSHC_HCE);
+	is = hc_read(UFSHC_IS);
+	ie = hc_read(UFSHC_IE);
+	iacr = hc_read(UFSHC_UTRIACR);
+	ahit = hc_read(UFSHC_AHIT);
+	base = hc_read(UFSHC_UTRLBA);
+	baseu = hc_read(UFSHC_UTRLBAU);
+	db = hc_read(UFSHC_UTRLDBR);
+	rsr = hc_read(UFSHC_UTRLRSR);
+	cnr = hc_read(UFSHC_UTRLCNR);
+	tm_base = hc_read(UFSHC_UTMRLBA);
+	tm_baseu = hc_read(UFSHC_UTMRLBAU);
+	tm_db = hc_read(UFSHC_UTMRLDBR);
+	tm_rsr = hc_read(UFSHC_UTMRLRSR);
+	if (ver >= 0x400 && (cap & CAP_MCQS)) {
+		mcq_cfg = hc_read(UFSHC_MCQ_CFG);
+	}
+	hc_say("ufs: native standalone: controller at %llx: CAP %08x (%u slots, 64-bit %s, MCQS %u), VER %08x, HCDDID %08x, HCPMID %08x\n",
+	    UFSHC_PHYS, cap, CAP_NUTRS(cap), (cap & CAP_64AS) ? "yes" : "no", (cap & CAP_MCQS) ? 1u : 0u, ver,
+	    hc_read(UFSHC_HCDDID), hc_read(UFSHC_HCPMID));
+	hc_say("ufs: native standalone: HCE %08x, HCS %08x, IS %08x, IE %08x, UTRIACR %08x, AHIT %08x, MCQ_CFG %08x\n",
+	    hce, hcs, is, ie, iacr, ahit, mcq_cfg);
+	hc_say("ufs: native standalone: UEFI transfer list %08x:%08x, doorbell %08x, run %08x, completion %08x; task list %08x:%08x, doorbell %08x, run %08x\n",
+	    baseu, base, db, rsr, cnr, tm_baseu, tm_base, tm_db, tm_rsr);
+
+	if (cap == 0 || cap == 0xffffffffu) {
+		no = "invalid CAP register";
+	} else if ((hce & 1) == 0) {
+		no = "the controller is not enabled";
+	} else if ((hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
+		no = "no device present or the transfer list not ready";
+	} else if ((mcq_cfg & 1) != 0) {
+		no = "controller is in MCQ mode (not legacy UTRL)";
+	} else if ((rsr & 1) == 0) {
+		no = "the transfer list is not running";
+	} else if (ver < 0x200 || ver >= 0x500) {
+		no = "a controller version other than 2.x, 3.x or 4.x";
+	} else if (CAP_NUTRS(cap) < SLOTS) {
+		no = "fewer than 32 slots";
+	} else if ((cap & CAP_64AS) == 0) {
+		no = "no 64-bit addressing";
+	} else if (is & IS_FATAL) {
+		no = "an error status";
+	} else if (db != 0) {
+		no = "a request in flight";
+	}
+	if (no != NULL) {
+		hc_say("ufs: native standalone: not used: %s\n", no);
+		hc_sm8850_standalone_cleanup();
+		return false;
+	}
+	if (only) {
+		hc_say("ufs: native standalone: as expected; ufs_native=2 asks for no more than this look\n");
+		return false;
+	}
+
+	bzero(&hc_loader, sizeof(hc_loader));
+	hc_loader.hc_pa = hc_pa;
+	hc_loader.slots = SLOTS;
+	hc_loader.ucd_offset = UFSHC_STANDALONE_UCD_OFF;
+	hc_loader.ucd_size = UFSHC_STANDALONE_UCD_SZ;
+	hc_loader.area_size = UFSHC_STANDALONE_AREA_SZ;
+	hc_loader.uefi_lo = base;
+	hc_loader.uefi_hi = baseu;
+	hc_standalone_take_back = 0;
+	hc_standalone_list_in = 0;
+	hc_standalone_sw_in = 0;
+	hc_standalone_sw_out = 0;
+	hc_standalone_cnr = 0;
+	hc_loader.take_back = &hc_standalone_take_back;
+	hc_loader.list_in = &hc_standalone_list_in;
+	hc_loader.switched_in = &hc_standalone_sw_in;
+	hc_loader.switched_out = &hc_standalone_sw_out;
+	hc_loader.cnr_at_switch = &hc_standalone_cnr;
+
+	hc_slot_buffer = UFSHC_STANDALONE_BUFSZ;
+	if (PE_parse_boot_argn("lowdma", &low_pa, sizeof(low_pa)) &&
+	    PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) &&
+	    low_pa != 0 && low_mb >= 4 && low_pa + (low_mb << 20) <= 0x100000000ULL) {
+		area_pa = low_pa + UFSHC_LOWDMA_AREA_OFF;
+		data_pa_base = low_pa + UFSHC_LOWDMA_DATA_OFF;
+		area = ml_io_map_unmappable((vm_offset_t)area_pa, round_page(UFSHC_STANDALONE_AREA_SZ), VM_WIMG_WCOMB);
+		data_va = ml_io_map_unmappable((vm_offset_t)data_pa_base,
+		    UFSHC_STANDALONE_SLOTS * UFSHC_STANDALONE_BUFSZ, VM_WIMG_WCOMB);
+		if (area == 0 || data_va == 0) {
+			hc_say("ufs: native standalone: could not map lowdma region at %llx\n", area_pa);
+			hc_sm8850_standalone_cleanup();
+			return false;
+		}
+		hc_standalone_lowdma = true;
+	} else {
+		vm_offset_t mem = 0;
+
+		if (kmem_alloc_contig(kernel_map, &mem, round_page(UFSHC_STANDALONE_AREA_SZ), PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			hc_say("ufs: native standalone: no memory for transfer list\n");
+			hc_sm8850_standalone_cleanup();
+			return false;
+		}
+		area = mem;
+		area_pa = kvtophys(mem);
+		hc_standalone_lowdma = false;
+	}
+	hc_loader.area_pa = area_pa;
+	hc_list_lo = (uint32_t)area_pa;
+	hc_list_hi = (uint32_t)(area_pa >> 32);
+
+	for (uint32_t i = 0; i < SLOTS; i++) {
+		struct hc_slot *s = &hc_slots[i];
+		struct hc_cmd c;
+
+		s->number = i;
+		s->utrd = (volatile uint32_t *)(area + 32 * i);
+		s->ucd = (volatile uint32_t *)(area + UFSHC_STANDALONE_UCD_OFF + i * UFSHC_STANDALONE_UCD_SZ);
+		s->ucd_pa = area_pa + UFSHC_STANDALONE_UCD_OFF + i * UFSHC_STANDALONE_UCD_SZ;
+		if (i >= 1 && i <= UFSHC_STANDALONE_SLOTS) {
+			if (hc_standalone_lowdma) {
+				uint32_t idx = i - 1;
+
+				s->data = (uint8_t *)(data_va + (vm_size_t)idx * UFSHC_STANDALONE_BUFSZ);
+				s->data_pa = data_pa_base + (uint64_t)idx * UFSHC_STANDALONE_BUFSZ;
+			} else {
+				vm_offset_t data = 0;
+
+				if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
+				    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+					hc_say("ufs: native standalone: no memory for slot %u buffer\n", i);
+					hc_sm8850_standalone_cleanup();
+					return false;
+				}
+				s->data = (uint8_t *)data;
+				s->data_pa = kvtophys(data);
+				FlushPoC_DcacheRegion(data, hc_slot_buffer);
+			}
+		}
+		hc_make_tur(&c, 0, (uint8_t)i);
+		if (hc_place(s, &c, 0) != 0) {
+			hc_say("ufs: native standalone: slot %u would not take its TEST UNIT READY\n", i);
+			hc_sm8850_standalone_cleanup();
+			return false;
+		}
+	}
+	{
+		thread_t th;
+
+		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
+			hc_say("ufs: native standalone: no poller thread\n");
+			hc_sm8850_standalone_cleanup();
+			return false;
+		}
+		thread_deallocate(th);
+	}
+	hc_standalone = true;
+	hc_nslots = UFSHC_STANDALONE_SLOTS;
+	hc_free = (uint32_t)(((1ULL << (UFSHC_STANDALONE_SLOTS + 1)) - 1) & ~1ULL);
+	hc_usable = true;
+	hc_say("ufs: native standalone: usable (STRICT READ-ONLY): %u slots at %llx (%s), %u read slots of %u KB each\n",
+	    SLOTS, area_pa, hc_standalone_lowdma ? "lowdma <4GB" : "kmem", UFSHC_STANDALONE_SLOTS, hc_slot_buffer >> 10);
+	return true;
+}
+
+/*
  * Before the kernel gives the phone back to the loader (loader_return, the other processors
  * already stopped): nothing more is sent, what is in flight is waited for, UEFI's list put back.
  * No locks (a stopped processor may hold one).
@@ -1366,6 +1897,7 @@ hakios_ufs_quiesce(void)
 	    (hc_read(UFSHC_UTRLRSR) & 1)) {
 		hc_say_late("ufs: native: at the end: UEFI's list is in (doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
 		hc_report("at the end", true);
+		hc_sm8850_standalone_cleanup();
 		return;
 	}
 	hc_in = false;
@@ -1373,9 +1905,11 @@ hakios_ufs_quiesce(void)
 		hc_say_late("ufs: native: at the end: this kernel's list LEFT IN for the loader to take back "
 		    "(ufs_native_leave=1; doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
 		hc_report("at the end", true);
+		hc_sm8850_standalone_cleanup();
 		return;
 	}
 	hc_put_back(&r);
 	hc_put_back_print("at the end", &r, true);
 	hc_report("at the end", true);
+	hc_sm8850_standalone_cleanup();
 }

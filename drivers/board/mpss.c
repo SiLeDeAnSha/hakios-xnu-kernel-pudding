@@ -80,6 +80,8 @@
 #include <sys/board/input.h>
 #include "board.h"
 #include "cache.h"
+#include "scm.h"
+#include "mdt.h"
 #include <sys/board/ipa.h>
 #include <sys/board/nas.h>
 #include <sys/board/qrtr.h>
@@ -103,7 +105,9 @@ extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with th
 static LCK_GRP_DECLARE(mpss_lock_group, "hakios-mpss");
 
 /* the modem's file systems, served from here (rmtfs, below) */
+static bool ipa_hw_v55;                 /* true on SM8850 (IPA v5.5 + GSI v5.0) */
 static bool rmtfs_buffer_make(void);
+static bool mpss_dsm_assign(bool to_modem);
 static bool ipa_firmware_load(void);
 static void ipa_firmware_stop(void);
 static bool ipa_loaded;                 /* the IPA's firmware runs (ipa_firmware_load()) */
@@ -180,26 +184,7 @@ tell(const char *format, ...)
 }
 #define printf say
 
-static void
-sleep_us(uint32_t us)
-{
-	delay_for_interval(us, NSEC_PER_USEC);
-}
-
-static void
-sleep_ms(uint32_t ms)
-{
-	delay_for_interval(ms, NSEC_PER_MSEC);
-}
-
-static uint64_t
-now_us(void)
-{
-	uint64_t nanoseconds;
-
-	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
-	return nanoseconds / 1000;
-}
+#include "time.h"
 
 /* Until every write to memory so far has been carried out ("dsb sy": board/cache.h). */
 static void
@@ -243,6 +228,7 @@ printable(char *to, size_t to_size, const void *from, size_t size)
 /* One access is one plain "ldr" or "str" in a function of its own (board/mmio.h; a host test puts its model behind them) */
 #define HAKIOS_MMIO_EXACT
 #include "mmio.h"
+#include "rpmh.h"
 
 struct block {
 	const char *name;
@@ -676,7 +662,15 @@ doorbells(void)
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
-		if (who == IPCC_NOBODY || who >> 16 != IPCC_MPSS) {
+		if (who == IPCC_NOBODY) {
+			return;
+		}
+		if (who == 0) {
+			/* Stale AOP mailbox ack (client 0, signal 0) would otherwise block MPSS doorbells in the IPCC FIFO */
+			wr(ipcc.base + IPCC_CLEAR, who);
+			continue;
+		}
+		if (who >> 16 != IPCC_MPSS) {
 			return;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
@@ -851,19 +845,7 @@ struct cmd_db_entry {
 static const struct cmd_db_header *cmd_db;
 
 static struct block rsc = { "rsc", 0x18220000, 0x10000 };
-#define RSC_TCS_BASE            0xd00
-#define RSC_IRQ_STATUS          (RSC_TCS_BASE + 0x04)   /* a bit per TCS: done */
-#define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 0x08)
-#define RSC_TCS(n)              (RSC_TCS_BASE + 672 * (n))
-#define TCS_WAIT_FOR_DONE       0x10
-#define TCS_CONTROL             0x14
-#define TCS_STATUS              0x18                    /* not zero: idle */
-#define TCS_ENABLED             0x1c
-#define TCS_COMMAND(c)          (0x30 + 20 * (c))       /* message id, address, value, status */
-#define TCS_ACTIVE_MODE         (1u << 16)
-#define TCS_TRIGGER             (1u << 24)
-#define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)       /* four bytes, an answer wanted, a write */
-#define RPMH_TCS                0                       /* the first of the two for requests made at once */
+static uint32_t rsc_tcs_offset = 0xd00u;
 
 /* The level position RPMh takes for that rail and level; -1: not found. */
 static int
@@ -926,20 +908,51 @@ static bool
 rails(uint32_t level)
 {
 	static const char *const names[2] = { "cx.lvl", "mss.lvl" };
-	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
+	static const char *const sm8850_bcms[] = { "SH0", "SH1", "MC0", "ACV", "CE0" };
+	uint32_t wanted[2], addresses[RPMH_MOST_COMMANDS] = { 0 }, values[RPMH_MOST_COMMANDS] = { 0 };
+	unsigned count = 0;
 	uint64_t began;
+	const char *err;
+	char extra[96] = "";
+	int at = 0;
 
+	wanted[0] = level;
+	/* SM8850 (phone.dts modem_pas): cx-uV-uA = 0x180 (384), mx-uV-uA = 0x140 (320) */
+	wanted[1] = (ipa_hw_v55 && level > 320u) ? 320u : level;
 	for (unsigned r = 0; r < 2; r++) {
-		int position = level == 0 ? 0 : rail_position(names[r], level, &addresses[r]);
+		int position = wanted[r] == 0 ? 0 : rail_position(names[r], wanted[r], &addresses[count]);
 
-		if (level == 0) {
-			rail_position(names[r], 0, &addresses[r]);
+		if (wanted[r] == 0) {
+			rail_position(names[r], 0, &addresses[count]);
 		}
-		if (position < 0 || addresses[r] == 0) {
-			printf("mpss: %u: no position for %s at level %u: the rails are not asked\n", step, names[r], level);
+		if (position < 0 || addresses[count] == 0) {
+			printf("mpss: %u: no position for %s at level %u: the rails are not asked\n", step, names[r], wanted[r]);
 			return false;
 		}
-		values[r] = (uint32_t)position;
+		values[count] = (uint32_t)position;
+		count++;
+	}
+	if (ipa_hw_v55) {
+		uint32_t xo_addr = 0;
+
+		if (rail_position("xo.lvl", level != 0 ? 3u : 0u, &xo_addr) >= 0 && xo_addr != 0 && count < RPMH_MOST_COMMANDS) {
+			int xo_pos = level != 0 ? rail_position("xo.lvl", 3u, &xo_addr) : 0;
+
+			addresses[count] = xo_addr;
+			values[count] = xo_pos >= 0 ? (uint32_t)xo_pos : 0u;
+			at += snprintf(extra + at, sizeof(extra) - (size_t)at, " xo.lvl=%u", values[count]);
+			count++;
+		}
+		for (unsigned b = 0; b < sizeof(sm8850_bcms) / sizeof(sm8850_bcms[0]) && count < RPMH_MOST_COMMANDS; b++) {
+			uint32_t bcm_addr = 0;
+
+			if (rail_position(sm8850_bcms[b], 0, &bcm_addr) >= 0 && bcm_addr != 0) {
+				addresses[count] = bcm_addr;
+				values[count] = (1u << 30) | (level != 0 ? ((1u << 29) | 0x3fffu) : 0u);
+				at += snprintf(extra + at, sizeof(extra) - (size_t)at, " %s", sm8850_bcms[b]);
+				count++;
+			}
+		}
 	}
 	need(&rsc);
 	if (leaving) {
@@ -951,45 +964,20 @@ rails(uint32_t level)
 	} else {
 		lck_mtx_lock(&hakios_rsc_lock);
 	}
-	/* (the boot loader leaves the trigger set after its last request, done: idle is what the status says) */
-	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0) {
-		printf("mpss: %u: TCS %u of the sequencer is busy (status %#x, control %#x): the rails are not asked\n", step, RPMH_TCS,
-		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
-		lck_mtx_unlock(&hakios_rsc_lock);
-		return false;
-	}
-	printf("mpss: %u: about to ask RPMh, through TCS %u, for cx.lvl (%#x) = %u and mss.lvl (%#x) = %u (level %u%s)\n", step,
-	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
+	printf("mpss: %u: about to ask RPMh (rsc %#x id %#x tcs %#x, %u cmds) for cx.lvl (%#x) = %u (lvl %u), mss.lvl (%#x) = %u (lvl %u)%s%s\n",
+	    step, rsc.phys, rd(rsc.base + RSC_DRV_ID), rsc_tcs_offset, count, addresses[0], values[0], wanted[0], addresses[1], values[1],
+	    wanted[1], extra, level == 0 ? " (given back)" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the modem's rails at level %u", step, level);
 	hold();
-	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	for (unsigned r = 0; r < 2; r++) {
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
-	}
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
-	settle();
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~TCS_TRIGGER);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_ACTIVE_MODE);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_TRIGGER);
 	began = now_us();
-	while (now_us() - began < 100000) {
-		done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS);
-		if (done) {
-			break;
-		}
-		sleep_us(50);
-	}
-	printf("mpss: %u: RPMh %s after %llu us; the commands' status %#x %#x, the TCS's %#x\n", step, done ? "HAS DONE IT" :
-	    "HAS NOT SAID DONE", now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12),
-	    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(1) + 12), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS));
-	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
+	err = hakios_rpmh_send_rsc(rsc.base, rsc_tcs_offset, addresses, values, count);
 	lck_mtx_unlock(&hakios_rsc_lock);
-	return done != 0;
+	if (err != NULL) {
+		printf("mpss: %u: RPMh HAS NOT SAID DONE after %llu us: %s\n", step, now_us() - began, err);
+		return false;
+	}
+	printf("mpss: %u: RPMh HAS DONE IT after %llu us\n", step, now_us() - began);
+	return true;
 }
 
 
@@ -1002,8 +990,9 @@ rails(uint32_t level)
 static bool
 rpmh_command(const char *name, uint32_t value)
 {
-	uint32_t address = 0, done = 0;
+	uint32_t address = 0;
 	uint64_t began;
+	const char *err;
 
 	if (rail_position(name, 0, &address) < 0 || address == 0) {
 		printf("mpss: %u: RPMh has no \"%s\": nothing is asked\n", step, name);
@@ -1011,39 +1000,19 @@ rpmh_command(const char *name, uint32_t value)
 	}
 	need(&rsc);
 	lck_mtx_lock(&hakios_rsc_lock);
-	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0) {
-		printf("mpss: %u: TCS %u of the sequencer is busy: \"%s\" is not asked\n", step, RPMH_TCS, name);
-		lck_mtx_unlock(&hakios_rsc_lock);
-		return false;
-	}
-	printf("mpss: %u: about to ask RPMh, through TCS %u, for %s (%#x) = %#x\n", step, RPMH_TCS, name, address, value);
+	printf("mpss: %u: about to ask RPMh (rsc %#x id %#x tcs %#x) for %s (%#x) = %#x\n", step, rsc.phys,
+	    rd(rsc.base + RSC_DRV_ID), rsc_tcs_offset, name, address, value);
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for %s = %#x", step, name, value);
 	hold();
-	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0), MSGID_WRITE_WAITED);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 4, address);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 8, value);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 1);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 1);
-	settle();
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~TCS_TRIGGER);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_ACTIVE_MODE);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_TRIGGER);
 	began = now_us();
-	while (now_us() - began < 100000) {
-		done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS);
-		if (done) {
-			break;
-		}
-		sleep_us(50);
-	}
-	printf("mpss: %u: RPMh %s after %llu us for %s; the command's status %#x\n", step, done ? "HAS DONE IT" : "HAS NOT SAID DONE",
-	    now_us() - began, name, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12));
-	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
+	err = hakios_rpmh_send_rsc(rsc.base, rsc_tcs_offset, &address, &value, 1);
 	lck_mtx_unlock(&hakios_rsc_lock);
-	return done != 0;
+	if (err != NULL) {
+		printf("mpss: %u: RPMh HAS NOT SAID DONE after %llu us for %s: %s\n", step, now_us() - began, name, err);
+		return false;
+	}
+	printf("mpss: %u: RPMh HAS DONE IT after %llu us for %s\n", step, now_us() - began, name);
+	return true;
 }
 
 #define BCM_VOTE(on, vote)      (1u << 30 | (uint32_t)(on) << 29 | ((vote) & 0x3fffu))
@@ -1099,10 +1068,17 @@ step_survey(void)
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
 #define MPSS_MEMORY_DEFAULT     0x8b800000u   /* dt: reserved-memory mpss@..., memory-region of qcom,mss */
+#define MPSS_MEMORY_SIZE_DEFAULT 0x0f600000u
 static uint32_t mpss_memory = MPSS_MEMORY_DEFAULT;
-#define MPSS_MEMORY_SIZE        0x0f600000u
-#define PAS_MPSS_DEFAULT        4               /* dt: qcom,pas-id of qcom,mss */
+static uint32_t mpss_memory_size = MPSS_MEMORY_SIZE_DEFAULT;
+#define MPSS_MEMORY_SIZE        mpss_memory_size
+static uint32_t mpss_dtb_memory, mpss_dtb_size; /* SM8850 companion modem_dtb.mdt region (0x99500000, 0x80000) */
+#define PAS_MPSS_DEFAULT        SCM_PAS_ID_MPSS /* 4, dt: qcom,pas-id of qcom,mss */
 static uint32_t pas_mpss = PAS_MPSS_DEFAULT;
+static uint32_t pas_mpss_dtb;                   /* 0x26 on SM8850; 0 on SM7325 (single-image PAS) */
+static uint32_t ipa_smem_item_size = 0x9000u;   /* dt: qcom,ipa-q6-smem-size (0x9000 SM7325, 0x19000 SM8850) */
+static char ipa_fw_default_name[64] = "yupik_ipa_fws";
+#define MDT_HEADER_MAX          (64u * 1024u)
 
 
 /*
@@ -1183,14 +1159,9 @@ image_file(const char *name, uint64_t *size, uint64_t *ours)
 }
 
 
-#define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)
-#define MAX_SEGMENTS            48
+#define MAX_SEGMENTS            64
 
-struct elf_segment {
-	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
-};
-
-static struct {
+struct mpss_mdt_image {
 	const uint8_t *header;
 	uint64_t header_size, header_ours;      /* ours: what image_file() said of it */
 	struct {
@@ -1201,110 +1172,152 @@ static struct {
 	} segment[MAX_SEGMENTS];
 	unsigned segments;
 	uint32_t size;
-} image;
+	bool relocatable;
+	uint32_t base_paddr;
+};
+
+static struct mpss_mdt_image image, dtb_image;
+
+static void
+mdt_image_forget(struct mpss_mdt_image *img)
+{
+	if (img->header != NULL && img->header_ours != 0) {
+		void *data = (void *)(uintptr_t)img->header;
+
+		kfree_data(data, img->header_ours);
+	}
+	for (unsigned s = 0; s < img->segments; s++) {
+		if (img->segment[s].file != NULL && img->segment[s].ours != 0) {
+			void *data = (void *)(uintptr_t)img->segment[s].file;
+
+			kfree_data(data, img->segment[s].ours);
+		}
+	}
+	bzero(img, sizeof(*img));
+}
 
 /* The image's files given back, those that were read into memory of ours, each with the size it was read with. */
 static void
 image_forget(void)
 {
-	if (image.header != NULL && image.header_ours != 0) {
-		void *data = (void *)(uintptr_t)image.header;
-
-		kfree_data(data, image.header_ours);
-	}
-	for (unsigned s = 0; s < image.segments; s++) {
-		if (image.segment[s].file != NULL && image.segment[s].ours != 0) {
-			void *data = (void *)(uintptr_t)image.segment[s].file;
-
-			kfree_data(data, image.segment[s].ours);
-		}
-	}
-	bzero(&image, sizeof(image));
+	mdt_image_forget(&image);
+	mdt_image_forget(&dtb_image);
 }
 
 static unsigned rmtfs_load(void);
 static void servreg_load(void);
 
 static bool
-step_firmware(void)
+load_mdt_image(struct mpss_mdt_image *img, const char *prefix, uint32_t region_base, uint32_t region_size)
 {
 	struct elf_segment segment;
+	char mdt_name[32];
 	const uint8_t *header;
 	uint64_t size = 0, files = 0, ours = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, base_paddr = 0, load_size = 0;
+	bool relocatable = false;
 
-	announce("find the modem's image in the small image or on the root, and check it against its own header");
-	image_forget();
-	image.segments = 0;
-	header = image_file("modem.mdt", &size, &ours);
+	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", prefix);
+	header = image_file(mdt_name, &size, &ours);
 	if (header == NULL) {
 		return false;
 	}
-	image.header = header;
-	image.header_size = size;
-	image.header_ours = ours;
-	count = size >= 52 + 2 * 32 ? header[44] | header[45] << 8 : 0;
-	/* (the count first: it is 0 for a file too short for a header, whose first five bytes may not be there) */
-	if (count < 3 || memcmp(header, "\177ELF\1", 5) != 0 || count > MAX_SEGMENTS || 52 + 32 * count > size || size > PAGE_SIZE) {
+	img->header = header;
+	img->header_size = size;
+	img->header_ours = ours;
+	count = mdt_segment_count(header, size, MAX_SEGMENTS, MDT_HEADER_MAX);
+	if (count == 0) {
 		uint8_t first[4] = { 0 };
 
 		memcpy(first, header, size < 4 ? size : 4);
-		printf("mpss: %u: fw/modem.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, first[0],
-		    first[1], first[2], first[3], count, size);
-		goto fail;
+		printf("mpss: %u: fw/%s is not such a header (%02x %02x %02x %02x, %llu bytes)\n", step, mdt_name, first[0],
+		    first[1], first[2], first[3], size);
+		return false;
 	}
+	if (!mdt_validate_layout(header, count, region_base, region_size, &relocatable, &base_paddr, &load_size)) {
+		printf("mpss: %u: %s segments do not fit the %#x-byte region at %#x\n", step, mdt_name, region_size, region_base);
+		return false;
+	}
+	if (!relocatable && base_paddr != region_base) {
+		printf("mpss: %u: %s is non-relocatable with lowest paddr %#x (expected %#x)\n", step, mdt_name, base_paddr,
+		    region_base);
+		return false;
+	}
+	img->relocatable = relocatable;
+	img->base_paddr = base_paddr;
 	for (uint32_t i = 0; i < count; i++) {
-		char name[16];
+		char name[32];
+		uint32_t at;
 
-		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
-		if (MDT_HASH(segment.flags)) {
-			hashes = segment.file_size;
-		}
-		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
+		mdt_segment(header, i, &segment);
+		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (segment.paddr < mpss_memory || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)mpss_memory + MPSS_MEMORY_SIZE) {
-			printf("mpss: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
-			    segment.memory_size);
-			goto fail;
+		at = relocatable ? (segment.paddr - base_paddr) : (segment.paddr - region_base);
+		if ((uint64_t)at + segment.memory_size > region_size) {
+			printf("mpss: %u: %s segment %u (%#x -> +%#x, %#x bytes) is not within the region\n", step, prefix, i,
+			    segment.paddr, at, segment.memory_size);
+			return false;
 		}
-		image.segment[image.segments].at = segment.paddr - mpss_memory;
-		image.segment[image.segments].file_size = segment.file_size;
-		image.segment[image.segments].memory_size = segment.memory_size;
-		image.segment[image.segments].file = NULL;
-		image.segment[image.segments].ours = 0;
+		for (uint32_t j = 0; j < img->segments; j++) {
+			if (!mdt_apart(at, segment.memory_size, img->segment[j].at, img->segment[j].memory_size)) {
+				printf("mpss: %u: %s segment %u (%#x, %#x bytes) overlaps an earlier segment\n", step, prefix, i,
+				    segment.paddr, segment.memory_size);
+				return false;
+			}
+		}
+		img->segment[img->segments].at = at;
+		img->segment[img->segments].file_size = segment.file_size;
+		img->segment[img->segments].memory_size = segment.memory_size;
+		img->segment[img->segments].file = NULL;
+		img->segment[img->segments].ours = 0;
 		if (segment.file_size != 0) {
 			uint64_t file_size = 0;
 
-			snprintf(name, sizeof(name), "modem.b%02u", i);
-			image.segment[image.segments].file = image_file(name, &file_size, &image.segment[image.segments].ours);
-			if (image.segment[image.segments].file == NULL) {
-				goto fail;
+			snprintf(name, sizeof(name), "%s.b%02u", prefix, i);
+			img->segment[img->segments].file = image_file(name, &file_size, &img->segment[img->segments].ours);
+			if (img->segment[img->segments].file == NULL) {
+				return false;
 			}
 			if (file_size != segment.file_size) {
 				printf("mpss: %u: fw/%s has %llu bytes, the header says %u\n", step, name, file_size, segment.file_size);
-				image.segments++;               /* (for its file to be given back) */
-				goto fail;
+				img->segments++;                /* (for its file to be given back) */
+				return false;
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
-		image.segments++;
+		img->segments++;
 	}
-	if (image.segments == 0 || lowest != mpss_memory || 52 + 32 * count + (uint64_t)hashes != size) {
-		printf("mpss: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
+	if (img->segments == 0 || !mdt_header_split(header, count, size, &hashes)) {
+		printf("mpss: %u: %s is not what TrustZone takes: %u segments to load; header file %llu bytes, table %u, hashes %u\n",
+		    step, mdt_name, img->segments, size, 52 + 32 * count, hashes);
+		return false;
+	}
+	img->size = load_size;
+	printf("mpss: %u: %s is whole (%s%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
+	    "bytes of %#x at %#x\n", step, mdt_name, img->header_ours != 0 ? "from /fw on the root" : "from the small image",
+	    relocatable ? ", relocatable" : "", size, hashes, img->segments, files, img->size, region_size, region_base);
+	return true;
+}
+
+static bool
+step_firmware(void)
+{
+	announce("find the modem's image in the small image or on the root, and check it against its own header");
+	image_forget();
+	if (!load_mdt_image(&image, "modem", mpss_memory, MPSS_MEMORY_SIZE)) {
 		goto fail;
 	}
-	image.header = header;
-	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - mpss_memory;
-	printf("mpss: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, image.header_ours != 0 ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, MPSS_MEMORY_SIZE, mpss_memory);
-	announce("read the modem's four file systems from the phone's storage into memory of ours (rmtfs below)");
+	if (pas_mpss_dtb != 0) {
+		if (mpss_dtb_memory == 0 || mpss_dtb_size == 0) {
+			printf("mpss: %u: dual-image PAS %#x requested without a modem DTB memory region\n", step, pas_mpss_dtb);
+			goto fail;
+		}
+		if (!load_mdt_image(&dtb_image, "modem_dtb", mpss_dtb_memory, mpss_dtb_size)) {
+			goto fail;
+		}
+	}
+	announce("read the modem's four file systems from the phone's storage into memory of ours (rmtfs below, strictly read-only)");
 	{
 		unsigned loaded = rmtfs_load();
 
@@ -1315,7 +1328,6 @@ step_firmware(void)
 	return true;
 fail:
 	image_forget();
-	image.segments = 0;
 	return false;
 }
 
@@ -1335,18 +1347,6 @@ step_mailbox(void)
 
 /* ---- TrustZone, and stopping the DSP --------------------------------------------------------------- */
 
-#define SCM_64                  (1ull << 30)
-#define SCM_SIP                 (2ull << 24)
-#define SCM_CALL(service, command) ((uint64_t)(service) << 8 | (command))
-#define SCM_PAS_INIT_IMAGE      SCM_CALL(2, 1)
-#define SCM_PAS_MEM_SETUP       SCM_CALL(2, 2)
-#define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
-#define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
-#define SCM_ONE_VALUE           1
-#define SCM_THREE_VALUES        3
-#define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
-#define SCM_INTERRUPTED         1
-
 static LCK_MTX_DECLARE(dsp_lock, &mpss_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
@@ -1358,37 +1358,19 @@ static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
     uint64_t *answer)
 {
-	uint64_t session = 0;
+	int result;
 
 	function |= SCM_64 | SCM_SIP;
 	printf("mpss: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
-#if defined(__arm64__) || defined(__aarch64__)            /* (a host test has no TrustZone: never answered, as below) */
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arguments;
-		register uint64_t x2 __asm__("x2") = first;
-		register uint64_t x3 __asm__("x3") = second;
-		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = fourth;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
-		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != SCM_INTERRUPTED) {
-			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
-			*answer = x1;
-			return (int32_t)x0;
-		}
+	result = hakios_scm_call4(function, arguments, first, second, third, fourth, answer);
+	if (result == SCM_GAVE_UP) {
+		printf("mpss: %u: TrustZone keeps saying the call was interrupted\n", step);
+		return -1;
 	}
-#else
-	(void)arguments, (void)fourth, (void)session;
-#endif
-	printf("mpss: %u: TrustZone keeps saying the call was interrupted\n", step);
-	return -1;
+	printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, result, *answer);
+	return result;
 }
 
 static uint32_t
@@ -1486,6 +1468,135 @@ dsp_ask_to_stop(uint32_t bound_ms)
 
 static void link_stop(void);
 
+/*
+ * SM8850 (canoe_mpss_resource +0x70 = 1, adsp_setup_32b_dma_allocs): TrustZone requires a 32-bit (< 4 GB)
+ * physical address for modem_dtb / modem SCM_PAS_INIT_IMAGE metadata buffers (passing > 4 GB returns -3145797),
+ * and Linux keeps the metadata buffer alive until after SCM_PAS_AUTH_AND_RESET (qcom_scm_pas_metadata_release).
+ * Carve 64 KB slots from the loader's lowdma= window [2 MB .. 2.25 MB) — leaving [0 .. 2 MB) for audio and
+ * [4 MB .. top) for PCIe MHI (drivers/board/pcie_qcom.c). Falls back to kmem_alloc when lowdma= is absent.
+ */
+#define MPSS_LOWDMA_DTB_META_OFF        0x200000u
+#define MPSS_LOWDMA_MAIN_META_OFF       0x210000u
+#define MPSS_LOWDMA_IPA_META_OFF        0x220000u
+#define MPSS_LOWDMA_ASSIGN_OFF          0x230000u
+
+struct pas_meta_hold {
+	vm_offset_t     va;
+	uint64_t        pa;
+	vm_size_t       size;
+	bool            from_lowdma;
+};
+
+static struct pas_meta_hold pas_meta_dtb, pas_meta_main;
+
+/* Volatile word/byte helpers: safe on Device-nGnRnE or Normal-NC lowdma mappings (never emits dc zva or unaligned SIMD) */
+static void
+mmio_zero(vm_offset_t dst, vm_size_t len)
+{
+	volatile uint64_t *p64 = (volatile uint64_t *)dst;
+	vm_size_t i = 0;
+
+	if ((dst & 7) == 0) {
+		for (; i + 8 <= len; i += 8) {
+			p64[i / 8] = 0;
+		}
+	}
+	for (; i < len; i++) {
+		((volatile uint8_t *)dst)[i] = 0;
+	}
+}
+
+static void
+mmio_copy(vm_offset_t dst, const void *src, vm_size_t len)
+{
+	const uint8_t *s = (const uint8_t *)src;
+	volatile uint8_t *d = (volatile uint8_t *)dst;
+	vm_size_t i = 0;
+
+	if ((dst & 7) == 0) {
+		for (; i + 8 <= len; i += 8) {
+			uint64_t w;
+
+			memcpy(&w, s + i, 8);
+			*(volatile uint64_t *)(uintptr_t)(d + i) = w;
+		}
+	}
+	for (; i < len; i++) {
+		d[i] = s[i];
+	}
+}
+
+static vm_offset_t
+mpss_lowdma_map(uint32_t offset, vm_size_t size, uint64_t *pa_out)
+{
+	uint64_t low_pa = 0, low_mb = 0;
+	vm_offset_t va;
+
+	if (!PE_parse_boot_argn("lowdma", &low_pa, sizeof(low_pa)) ||
+	    !PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb)) ||
+	    low_pa == 0u || low_mb < 4u ||
+	    (uint64_t)offset + (uint64_t)size > (4ULL << 20) ||
+	    low_pa + (low_mb << 20) > 0x100000000ULL) {
+		return 0;
+	}
+	va = ml_io_map_unmappable((vm_offset_t)(low_pa + offset), size, VM_WIMG_WCOMB);
+	if (va == 0) {
+		return 0;
+	}
+	*pa_out = low_pa + offset;
+	return va;
+}
+
+static bool
+pas_meta_alloc(struct pas_meta_hold *hold, uint32_t lowdma_off, vm_size_t alloc_size)
+{
+	kern_return_t kr;
+
+	bzero(hold, sizeof(*hold));
+	hold->va = mpss_lowdma_map(lowdma_off, alloc_size, &hold->pa);
+	if (hold->va != 0) {
+		mmio_zero(hold->va, alloc_size);
+		hold->size = alloc_size;
+		hold->from_lowdma = true;
+		return true;
+	}
+	if (alloc_size <= PAGE_SIZE) {
+		kr = kmem_alloc(kernel_map, &hold->va, alloc_size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+	} else {
+		kr = kmem_alloc_contig(kernel_map, &hold->va, alloc_size, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT);
+	}
+	if (kr != KERN_SUCCESS) {
+		hold->va = 0;
+		return false;
+	}
+	hold->pa = kvtophys(hold->va);
+	hold->size = alloc_size;
+	hold->from_lowdma = false;
+	return true;
+}
+
+static void
+pas_meta_release(struct pas_meta_hold *hold)
+{
+	if (hold->va == 0) {
+		return;
+	}
+	if (hold->from_lowdma) {
+		ml_io_unmap(hold->va, hold->size);
+	} else {
+		kmem_free(kernel_map, hold->va, hold->size);
+	}
+	bzero(hold, sizeof(*hold));
+}
+
+static void
+pas_meta_release_all(void)
+{
+	pas_meta_release(&pas_meta_dtb);
+	pas_meta_release(&pas_meta_main);
+}
+
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
 dsp_shutdown(const char *why)
@@ -1499,17 +1610,33 @@ dsp_shutdown(const char *why)
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
 	result = scm("to shut the modem down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss, 0, 0, 0, &answer);
-	if (result != 0 || answer != 0) {
-		printf("mpss: %u: TRUSTZONE DOES NOT SHUT THE MODEM DOWN: the call returns %d, its answer is %#llx\n", step, result,
-		    answer);
-		return false;
+	if (ipa_hw_v55 && !leaving && (result != 0 || answer != 0)) {
+		/* SM8850 (canoe_mpss_resource decrypt_shutdown = 1): poll PAS_SHUTDOWN up to 20 x 100 ms */
+		for (unsigned tries = 0; tries < 20 && (result != 0 || answer != 0); tries++) {
+			sleep_ms(100);
+			result = scm("to shut the modem down (poll)", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss, 0, 0, 0, &answer);
+		}
 	}
-	printf("mpss: %u: THE MODEM IS SHUT DOWN\n", step);
+	if (pas_mpss_dtb != 0) {
+		uint64_t dtb_answer = ~0ull;
+
+		(void)scm("to shut the modem DTB down", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dtb_answer);
+	}
+	if (!leaving) {
+		pas_meta_release_all();
+	}
+	if (result != 0 || answer != 0) {
+		printf("mpss: %u: TRUSTZONE DOES NOT SHUT THE MODEM DOWN: the call returns %d, its answer is %#llx (cleaning up host state)\n",
+		    step, result, answer);
+	} else {
+		printf("mpss: %u: THE MODEM IS SHUT DOWN\n", step);
+	}
 	if (ipa_loaded) {
 		ipa_firmware_stop();
 		ipa_loaded = false;
 	}
 	if (!leaving) {
+		(void)mpss_dsm_assign(false);
 		rmtfs_share(false);
 	}
 	need(&ipcc);
@@ -1521,25 +1648,70 @@ dsp_shutdown(const char *why)
 		rails(0);
 		rails_asked = false;
 	}
-	return true;
+	return result == 0 && answer == 0;
 }
 
 /* ---- step 4: TrustZone takes the header ------------------------------------------------------------ */
 
 static bool
+pas_init_and_setup(const char *label, uint32_t pas_id, const struct mpss_mdt_image *img, uint32_t region_base,
+    uint32_t setup_size, uint32_t lowdma_off, struct pas_meta_hold *meta_out)
+{
+	vm_size_t alloc_size = round_page((vm_size_t)img->header_size);
+	uint64_t answer = ~0ull;
+	int32_t result;
+	char what[96];
+
+	pas_meta_release(meta_out);
+	if (!pas_meta_alloc(meta_out, lowdma_off, alloc_size)) {
+		printf("mpss: %u: no memory for %s header (%lu bytes)\n", step, label, (unsigned long)alloc_size);
+		return false;
+	}
+	if (meta_out->from_lowdma) {
+		mmio_copy(meta_out->va, img->header, img->header_size);
+	} else {
+		memcpy((void *)meta_out->va, img->header, img->header_size);
+		hakios_cache_flush(meta_out->va, meta_out->va + alloc_size);
+	}
+	settle();
+	printf("mpss: %u: %s metadata buffer at pa %#llx (%lu bytes, %s)\n", step, label, meta_out->pa,
+	    (unsigned long)alloc_size, meta_out->from_lowdma ? "lowdma <4GB" : "kmem");
+	snprintf(what, sizeof(what), "to take the %s header (PAS %#x)", label, pas_id);
+	result = scm(what, SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_id, meta_out->pa, 0, 0, &answer);
+	if (result != 0 || answer != 0) {
+		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s HEADER (PAS %#x): returns %d, answer %#llx\n", step, label,
+		    pas_id, result, answer);
+		pas_meta_release(meta_out);
+		return false;
+	}
+	printf("mpss: %u: TRUSTZONE ACCEPTS THE %s SIGNATURE (PAS %#x)\n", step, label, pas_id);
+
+	snprintf(what, sizeof(what), "where the %s image will be (PAS %#x)", label, pas_id);
+	result = scm(what, SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_id, region_base, setup_size, 0, &answer);
+	if (result != 0 || answer != 0) {
+		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE %s PLACE (PAS %#x): returns %d, answer %#llx\n", step, label,
+		    pas_id, result, answer);
+		(void)scm("to roll back PAS init", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_id, 0, 0, 0, &answer);
+		pas_meta_release(meta_out);
+		return false;
+	}
+	printf("mpss: %u: TrustZone takes the %s place (PAS %#x): %#x bytes at %#x (image %#x)\n", step, label, pas_id,
+	    setup_size, region_base, img->size);
+	return true;
+}
+
+static bool
 step_header(void)
 {
 	struct smp2p words;
-	vm_offset_t page = 0;
-	uint64_t answer = ~0ull;
-	int32_t result;
+	uint32_t main_setup_size = ipa_hw_v55 ? image.size : MPSS_MEMORY_SIZE;
 
-	if (image.segments == 0) {
+	if (image.segments == 0 || (pas_mpss_dtb != 0 && dtb_image.segments == 0)) {
 		return false;
 	}
 	if (dsp_words(&words)) {
 		show_words("the DSP has left words in the shared memory", &words);
-		announce("ask TrustZone to shut down an modem that a kernel before this one may have left running");
+		announce("ask TrustZone to shut down a modem that a kernel before this one may have left running");
 		if (!dsp_shutdown("it may be running")) {
 			return false;
 		}
@@ -1552,30 +1724,18 @@ step_header(void)
 		printf("mpss: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
-	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		printf("mpss: %u: no memory\n", step);
-		return false;
+	announce("hand the modem header(s) to TrustZone to check signature(s) and register memory region(s)");
+	if (pas_mpss_dtb != 0) {
+		/*
+		 * SM8850 (qcom_q6v5_pas.ko adsp_load -> adsp_start): modem_dtb (PAS 0x26) is initialized,
+		 * loaded, and authenticated FIRST; primary modem (PAS 4) is initialized and loaded
+		 * immediately after PAS_AUTH_AND_RESET(0x26) inside step_start().
+		 */
+		return pas_init_and_setup("modem DTB", pas_mpss_dtb, &dtb_image, mpss_dtb_memory, dtb_image.size,
+		    MPSS_LOWDMA_DTB_META_OFF, &pas_meta_dtb);
 	}
-	memcpy((void *)page, image.header, image.header_size);
-	hakios_cache_flush(page, page + PAGE_SIZE);
-	settle();
-	result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_mpss, kvtophys(page), 0, 0, &answer);
-	if (result != 0 || answer != 0) {
-		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
-		return false;
-	}
-	printf("mpss: %u: TRUSTZONE ACCEPTS THE MODEM'S SIGNATURE FROM THIS KERNEL\n", step);
-
-	announce("tell TrustZone where the image will be: the whole of the modem's memory, as Linux does");
-	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_mpss, mpss_memory, MPSS_MEMORY_SIZE, 0, &answer);
-	if (result != 0 || answer != 0) {
-		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
-		return false;
-	}
-	printf("mpss: %u: TrustZone takes the place: %#x bytes at %#x (the image takes %#x of them)\n", step, MPSS_MEMORY_SIZE, mpss_memory,
-	    image.size);
-	return true;
+	return pas_init_and_setup("modem", pas_mpss, &image, mpss_memory, main_setup_size,
+	    MPSS_LOWDMA_MAIN_META_OFF, &pas_meta_main);
 }
 
 /* ---- step 5: the image, in the DSP's memory --------------------------------------------------------- */
@@ -1583,86 +1743,103 @@ step_header(void)
 static bool image_written;
 
 static uint64_t
-segment_word(unsigned s, uint32_t at)
+segment_word(const struct mpss_mdt_image *img, unsigned s, uint32_t at)
 {
 	uint64_t word = 0;
 
-	for (unsigned b = 0; b < 8 && at + b < image.segment[s].file_size; b++) {
-		word |= (uint64_t)image.segment[s].file[at + b] << (8 * b);
+	for (unsigned b = 0; b < 8 && at + b < img->segment[s].file_size; b++) {
+		word |= (uint64_t)img->segment[s].file[at + b] << (8 * b);
 	}
 	return word;
 }
 
 /* A segment written at its place: words of eight where it begins on one, bytes where it does not or at its end. */
 static void
-segment_put(volatile uint8_t *dsp_memory, unsigned s)
+segment_put(volatile uint8_t *dsp_memory, const struct mpss_mdt_image *img, unsigned s)
 {
-	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+	uint32_t at = img->segment[s].at, size = img->segment[s].memory_size, i = 0;
 
 	if ((at & 7) == 0) {
 		volatile uint64_t *to = (volatile uint64_t *)(dsp_memory + at);
 
 		for (; i + 8 <= size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+			to[i / 8] = segment_word(img, s, i);
 		}
 	}
 	for (; i < size; i++) {
-		dsp_memory[at + i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
+		dsp_memory[at + i] = i < img->segment[s].file_size ? img->segment[s].file[i] : 0;
 	}
 }
 
 /* ... and read back: how many words of eight (or bytes, where it is not written by words) differ. */
 static uint64_t
-segment_check(volatile uint8_t *dsp_memory, unsigned s)
+segment_check(volatile uint8_t *dsp_memory, const struct mpss_mdt_image *img, unsigned s)
 {
-	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+	uint32_t at = img->segment[s].at, size = img->segment[s].memory_size, i = 0;
 	uint64_t wrong = 0;
 
 	if ((at & 7) == 0) {
 		volatile uint64_t *from = (volatile uint64_t *)(dsp_memory + at);
 
 		for (; i + 8 <= size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+			wrong += from[i / 8] != segment_word(img, s, i);
 		}
 	}
 	for (; i < size; i++) {
-		wrong += dsp_memory[at + i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
+		wrong += dsp_memory[at + i] != (i < img->segment[s].file_size ? img->segment[s].file[i] : 0);
 	}
 	return wrong;
 }
 
 static bool
-step_image(void)
+write_mdt_image(const char *label, const struct mpss_mdt_image *img, uint32_t region_base)
 {
 	volatile uint8_t *dsp_memory;
 	uint64_t written = 0, cleared = 0, wrong = 0, began;
 
-	if (image.segments == 0) {
-		return false;
-	}
-	announce("put the image's segments into the modem's memory (0x8b800000, 246 MB: memory of nobody's until TrustZone starts "
-	    "the modem), with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(mpss_memory, image.size, VM_WIMG_WCOMB);
+	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(region_base, img->size, VM_WIMG_WCOMB);
 	if (dsp_memory == NULL) {
-		printf("mpss: %u: the modem's memory cannot be mapped (%#x bytes)\n", step, image.size);
+		printf("mpss: %u: %s memory at %#x cannot be mapped (%#x bytes)\n", step, label, region_base, img->size);
 		return false;
 	}
-	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, mpss_memory);
+	snprintf(last_write, sizeof(last_write), "step %u wrote %s at %#x", step, label, region_base);
 	began = now_us();
-	for (unsigned s = 0; s < image.segments; s++) {
-		segment_put(dsp_memory, s);
-		written += image.segment[s].file_size;
-		cleared += image.segment[s].memory_size - image.segment[s].file_size;
+	for (unsigned s = 0; s < img->segments; s++) {
+		segment_put(dsp_memory, img, s);
+		written += img->segment[s].file_size;
+		cleared += img->segment[s].memory_size - img->segment[s].file_size;
 	}
 	settle();
-	for (unsigned s = 0; s < image.segments; s++) {
-		wrong += segment_check(dsp_memory, s);
+	for (unsigned s = 0; s < img->segments; s++) {
+		wrong += segment_check(dsp_memory, img, s);
 	}
-	printf("mpss: %u: %u segments, %llu bytes written and %llu cleared in %llu ms; read back, %llu words or bytes differ\n", step,
-	    image.segments, written, cleared, (now_us() - began) / 1000, wrong);
+	printf("mpss: %u: %s: %u segments, %llu bytes written and %llu cleared in %llu ms; read back, %llu words or bytes differ\n",
+	    step, label, img->segments, written, cleared, (now_us() - began) / 1000, wrong);
 	settle();
-	ml_io_unmap((vm_offset_t)dsp_memory, image.size);
-	image_written = wrong == 0;
+	ml_io_unmap((vm_offset_t)dsp_memory, img->size);
+	return wrong == 0;
+}
+
+static bool
+step_image(void)
+{
+	bool ok = true;
+
+	if (image.segments == 0 || (pas_mpss_dtb != 0 && dtb_image.segments == 0)) {
+		return false;
+	}
+	announce("put the modem image segment(s) into reserved memory, with zeroes where a segment is longer than its file, and read back");
+	if (pas_mpss_dtb != 0) {
+		/* Primary modem segments are loaded in step_start() right after PAS_AUTH_AND_RESET(0x26) */
+		ok = write_mdt_image("modem DTB", &dtb_image, mpss_dtb_memory);
+		image_written = ok;
+		if (!ok) {
+			image_forget();
+		}
+		return image_written;
+	}
+	ok = write_mdt_image("modem", &image, mpss_memory);
+	image_written = ok;
 	image_forget();                         /* (it is in the modem's memory now: what was read of the root, given back) */
 	return image_written;
 }
@@ -1831,8 +2008,9 @@ step_our_item(void)
 		if (ipa_item != 0) {
 			if (smem_item(ipa_item, &ipa_size) != 0) {
 				printf("mpss: %u: the IPA's item %u is there already (%u bytes)\n", step, ipa_item, ipa_size);
-			} else if (our_item_make(partition, ipa_item, 0x9000)) {
-				tell("mpss: %u: THE IPA'S ITEM %u MADE, 0x9000 bytes, zeroed (the modem's filter tables go there)\n", step, ipa_item);
+			} else if (our_item_make(partition, ipa_item, ipa_smem_item_size)) {
+				tell("mpss: %u: THE IPA'S ITEM %u MADE, %#x bytes, zeroed (the modem's filter tables go there)\n",
+				    step, ipa_item, ipa_smem_item_size);
 			} else {
 				printf("mpss: %u: the IPA's item %u could not be made\n", step, ipa_item);
 			}
@@ -1879,52 +2057,59 @@ static struct block gsi_ee0 = { "gsi-ee0", 0x01e16000, 0x1000 };
 static void
 ipa_status(const char *when)
 {
-	uint32_t shared, uc0, uc3, uc5, uc7, uc8, gsi, error;
+	uint32_t shared, uc_base, uc0, uc3, uc5, uc7, uc8, uc9, gsi, error;
 
 	need(&ipa_regs);
 	need(&ipa_sram);
 	need(&gsi_ee0);
-	shared = rd(ipa_regs.base + 0x54);
-	uc0 = rd(ipa_sram.base + 0x00);         /* command (byte 0) */
-	uc3 = rd(ipa_sram.base + 0x0c);         /* response (byte 0) */
-	uc5 = rd(ipa_sram.base + 0x14);         /* event (byte 0) */
-	uc7 = rd(ipa_sram.base + 0x1c);         /* first error address */
-	uc8 = rd(ipa_sram.base + 0x20);         /* hw_state (byte 0), warning counter (byte 1) */
-	gsi = rd(gsi_ee0.base + 0x000);         /* GSI_STATUS */
-	error = rd(gsi_ee0.base + 0x200);       /* ERROR_LOG */
+	shared = rd(ipa_regs.base + (ipa_hw_v55 ? 0x5cu : 0x54u));
+	ipa_mem_offset = 8 * (shared >> 16);
+	uc_base = ipa_hw_v55 ? (ipa_mem_offset + 0x1000u) : 0u;
+	if (uc_base + 0x28u <= ipa_sram.size) {
+		uc0 = rd(ipa_sram.base + uc_base + 0x00);       /* command (byte 0) */
+		uc3 = rd(ipa_sram.base + uc_base + 0x0c);       /* response (byte 0) */
+		uc5 = rd(ipa_sram.base + uc_base + 0x14);       /* event (byte 0) */
+		uc7 = rd(ipa_sram.base + uc_base + 0x1c);       /* first error address */
+		uc8 = rd(ipa_sram.base + uc_base + 0x20);       /* hw_state (byte 0), warning counter (byte 1) */
+		uc9 = rd(ipa_sram.base + uc_base + 0x24);       /* interface version */
+	} else {
+		uc0 = uc3 = uc5 = uc7 = uc8 = uc9 = 0;
+	}
+	gsi = rd(gsi_ee0.base + 0x000);                         /* GSI_STATUS */
+	error = rd(gsi_ee0.base + (ipa_hw_v55 ? 0x240u : 0x200u)); /* ERROR_LOG */
 	tell("mpss: ipa: %s: shared memory %#x (offset %u, %u bytes); uC command %#x response %#x (1: booted) event %#x error address %#x "
 	    "hw_state %u warnings %u, interface %#x; GSI status %#x (%s), error log %#x\n", when, shared, 8 * (shared >> 16),
-	    8 * (shared & 0xffff), uc0 & 0xff, uc3 & 0xff, uc5 & 0xff, uc7, uc8 & 0xff, (uc8 >> 8) & 0xff, rd(ipa_sram.base + 0x24) & 0xffff,
+	    8 * (shared & 0xffff), uc0 & 0xff, uc3 & 0xff, uc5 & 0xff, uc7, uc8 & 0xff, (uc8 >> 8) & 0xff, uc9 & 0xffff,
 	    gsi, gsi & 1 ? "ENABLED" : "NOT ENABLED", error);
-	ipa_mem_offset = 8 * (shared >> 16);
 }
 
 
 /*
  * The IPA's local memory as Linux's ipa_mem_config() and ipa_mem_setup() leave it before the modem
  * is told of it: zeroed, with "canaries" (0xdeadbeef) in the words before the regions that have
- * them (IPA v4.11: ipa_data-v4.11.c), and the register that says where the modem's processing
- * contexts begin. The modem reads this memory for the microcontroller's state and its own tables;
- * what it finds there after power-on is whatever was left.
+ * them (IPA v4.11 or IPA v5.5), and the register that says where the modem's processing contexts begin.
  */
 static void
 ipa_memory_init(void)
 {
 	static const struct {
 		uint16_t offset, canaries;
-	} regions[] = {
-		/* Android's _ipa_init_sram_v3() for IPA 4.11 (its ipa_4_11_mem_part): two before each table and the modem's
-		 * headers and processing contexts, one 16 bytes before the NAT table (0x17a0) and the modem's quota statistics
-		 * (0x1d00), two before the modem's region (0x27d8), one at the end */
+	} regions_v411[] = {
 		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 }, { 0x0608, 2 },
 		{ 0x0688, 2 }, { 0x0ad0, 2 }, { 0x1794, 1 }, { 0x1cf4, 1 }, { 0x27d8, 2 }, { 0x3000, 1 },
 	};
-	const uint32_t size = 0x3000;
+	static const struct {
+		uint16_t offset, canaries;
+	} regions_v55[] = {
+		/* Linux drivers/net/ipa/data/ipa_data-v5.5.c ipa_mem_local_data[] */
+		{ 0x1288, 2 }, { 0x1308, 2 }, { 0x1388, 2 }, { 0x1408, 2 },
+		{ 0x1488, 2 }, { 0x1528, 2 }, { 0x15c8, 2 }, { 0x1668, 2 },
+		{ 0x1708, 2 }, { 0x1b40, 2 }, { 0x2868, 2 }, { 0x29b8, 2 },
+		{ 0x2cd0, 2 }, { 0x3898, 2 }, { 0x4ee8, 2 },
+	};
+	const uint32_t size = ipa_hw_v55 ? 0x5000u : 0x3000u;
+	const uint32_t zero_from = ipa_hw_v55 ? 0x1280u : 0x0288u;
 
-	/*
-	 * (the offset is the IPA's register's, up to half a megabyte, and the local memory is mapped as 0x4000 bytes: its
-	 * 0x3000, the canaries before the regions among them, are written only where they lie inside that)
-	 */
 	if ((uint64_t)ipa_mem_offset + size > ipa_sram.size) {
 		printf("mpss: ipa: its local memory said to begin at offset %#x: %#x bytes from there are not inside the %#x mapped; "
 		    "left as it is\n", ipa_mem_offset, size, ipa_sram.size);
@@ -1932,32 +2117,30 @@ ipa_memory_init(void)
 	}
 	need(&ipa_sram);
 	need(&ipa_regs);
-	/* from 0x288: the microcontroller's own area (its shared words at 0, its info at 0x80) is left alone, as Linux leaves it */
-	for (uint32_t at = 0x288; at < size; at += 4) {
+	for (uint32_t at = zero_from; at < size; at += 4) {
 		wr(ipa_sram.base + ipa_mem_offset + at, 0);
 	}
-	for (unsigned r = 0; r < sizeof(regions) / sizeof(regions[0]); r++) {
-		for (unsigned c = 1; c <= regions[r].canaries; c++) {
-			wr(ipa_sram.base + ipa_mem_offset + regions[r].offset - 4 * c, 0xdeadbeef);
+	if (ipa_hw_v55) {
+		for (unsigned r = 0; r < sizeof(regions_v55) / sizeof(regions_v55[0]); r++) {
+			for (unsigned c = 1; c <= regions_v55[r].canaries; c++) {
+				wr(ipa_sram.base + ipa_mem_offset + regions_v55[r].offset - 4 * c, 0xdeadbeef);
+			}
 		}
+		wr(ipa_regs.base + 0x478, ipa_mem_offset + 0x1b40u);    /* v5.5 LOCAL_PKT_PROC_CNTXT */
+	} else {
+		for (unsigned r = 0; r < sizeof(regions_v411) / sizeof(regions_v411[0]); r++) {
+			for (unsigned c = 1; c <= regions_v411[r].canaries; c++) {
+				wr(ipa_sram.base + ipa_mem_offset + regions_v411[r].offset - 4 * c, 0xdeadbeef);
+			}
+		}
+		wr(ipa_regs.base + 0x1e8, ipa_mem_offset + 0x0ad0u);    /* v4.11 LOCAL_PKT_PROC_CNTXT */
 	}
-	wr(ipa_regs.base + 0x1e8, ipa_mem_offset + 0x0ad0);    /* LOCAL_PKT_PROC_CNTXT: the modem's processing contexts */
 	settle();
-	printf("mpss: ipa: its local memory zeroed (0x288..%#x at offset %#x), the canaries written, the processing contexts' base set\n",
-	    size, ipa_mem_offset);
+	printf("mpss: ipa: its local memory zeroed (%#x..%#x at offset %#x), the canaries written, the processing contexts' base set\n",
+	    zero_from, size, ipa_mem_offset);
 }
 
 
-/*
- * What Android's IPA driver programs into the IPA after its firmware starts and before the modem
- * boots (techpack/dataipa, ipa3_post_init(): ipa3_init_hw(), ipa3_set_resorce_groups_min_max_limits(),
- * ipa3_cfg_route()), as read from its source for IPA 4.11 and from the live registers of the phone's
- * Android (debugfs gen_reg): the QSB masters' outstanding reads and writes, the Qtime timers, the
- * GSI's in-order bits of COMP_CFG, the idle indication for clock division, the resource groups'
- * limits (without them nothing can be processed: the modem's own commands to the IPA would never
- * complete, and its answer to INIT_DRIVER never come), and the default route. Nothing of the
- * application processor's own pipes: there is no data path on this side yet.
- */
 #define IPA_COMP_CFG            0x3c
 #define IPA_ROUTE               0x48
 #define IPA_QSB_MAX_WRITES      0x74
@@ -1966,19 +2149,81 @@ ipa_memory_init(void)
 #define IPA_QTIME_TIMESTAMP_CFG 0x24c
 #define IPA_TIMERS_XO_CLK_DIV_CFG 0x250
 #define IPA_TIMERS_PULSE_GRAN_CFG 0x254
-#define IPA_SRC_RSRC_GRP_01(n)  (0x400 + 0x20 * (n))    /* groups 0 and 1: x_min [5:0] x_max [13:8] y_min [21:16] y_max [29:24] */
+#define IPA_SRC_RSRC_GRP_01(n)  (0x400 + 0x20 * (n))
 #define IPA_SRC_RSRC_GRP_23(n)  (0x404 + 0x20 * (n))
 #define IPA_DST_RSRC_GRP_01(n)  (0x500 + 0x20 * (n))
 #define IPA_DST_RSRC_GRP_23(n)  (0x504 + 0x20 * (n))
+#define IPA_V55_COMP_CFG        0x48
+#define IPA_V55_ROUTE           0x54
+#define IPA_V55_QSB_MAX_WRITES  0x70
+#define IPA_V55_QSB_MAX_READS   0x74
+#define IPA_V55_IDLE_INDICATION_CFG 0x4a8
+#define IPA_V55_QTIME_TIMESTAMP_CFG 0x4ac
+#define IPA_V55_TIMERS_XO_CLK_DIV_CFG 0x4b0
+#define IPA_V55_TIMERS_PULSE_GRAN_CFG 0x4b4
+#define IPA_V55_SRC_RSRC_GRP(n, pair) (0x500u + 0x20u * (n) + 4u * (pair))
+#define IPA_V55_DST_RSRC_GRP(n, pair) (0x600u + 0x20u * (n) + 4u * (pair))
 #define RSRC(xmin, xmax, ymin, ymax) ((uint32_t)(xmin) | (uint32_t)(xmax) << 8 | (uint32_t)(ymin) << 16 | (uint32_t)(ymax) << 24)
 
 static void
 ipa_hardware_init(void)
 {
-	static const uint8_t source[5] = { 6, 8, 18, 2, 15 };  /* packet contexts, descriptor lists, descriptor buffers, HPS DMARs, ACK entries: group 0 (UL/DL) */
+	static const uint8_t source[5] = { 6, 8, 18, 2, 15 };
 	uint32_t value;
 
 	need(&ipa_regs);
+	if (ipa_hw_v55) {
+		/* IPA v5.5 (SM8850): Linux drivers/net/ipa/data/ipa_data-v5.5.c + reg/ipa_reg-v5.5.c */
+		value = rd(ipa_regs.base + IPA_V55_QSB_MAX_WRITES);
+		wr(ipa_regs.base + IPA_V55_QSB_MAX_WRITES, value & ~0xffu);                     /* DDR=0 (unlimited), PCIe=0 */
+		value = rd(ipa_regs.base + IPA_V55_QSB_MAX_READS);
+		wr(ipa_regs.base + IPA_V55_QSB_MAX_READS, (value & ~0xffff00ffu) | 12u | (8u << 4));
+		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0);
+		wr(ipa_regs.base + IPA_V55_QTIME_TIMESTAMP_CFG, 0x180e8e);
+		wr(ipa_regs.base + IPA_V55_TIMERS_PULSE_GRAN_CFG, 0x123);
+		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0xbf);
+		wr(ipa_regs.base + IPA_V55_TIMERS_XO_CLK_DIV_CFG, 0x800000bf);
+		value = rd(ipa_regs.base + IPA_V55_COMP_CFG);
+		wr(ipa_regs.base + IPA_V55_COMP_CFG, value | (1u << 7) | (1u << 8));
+		wr(ipa_regs.base + IPA_V55_IDLE_INDICATION_CFG, 256);
+		/* Source resource groups 0..5 across 5 resource types */
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 0), RSRC(3, 9, 4, 10));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 1), 0);
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(0, 2), RSRC(1, 63, 0, 63));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 0), RSRC(9, 9, 12, 12));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 1), 0);
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(1, 2), RSRC(10, 10, 0, 0));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 0), RSRC(9, 9, 24, 24));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 1), 0);
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(2, 2), RSRC(20, 20, 0, 0));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 0), RSRC(0, 63, 0, 63));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 1), 0);
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(3, 2), RSRC(1, 63, 0, 63));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 0), RSRC(22, 22, 16, 16));
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 1), 0);
+		wr(ipa_regs.base + IPA_V55_SRC_RSRC_GRP(4, 2), RSRC(16, 16, 0, 0));
+		/* Destination resource groups 0..6 across 3 resource types */
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 0), RSRC(6, 6, 5, 5));
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 1), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 2), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(0, 3), RSRC(39, 39, 0, 0));
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 0), RSRC(0, 3, 0, 3));
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 1), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 2), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(1, 3), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 0), RSRC(0, 63, 0, 63));
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 1), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 2), 0);
+		wr(ipa_regs.base + IPA_V55_DST_RSRC_GRP(2, 3), 0);
+		/* ROUTE: DEF_PIPE=16 (AP_LAN_RX), FRAG_DEF_PIPE=16, DEF_HDR_TABLE(bit 26), DEF_RETAIN_HDR(bit 27) */
+		wr(ipa_regs.base + IPA_V55_ROUTE, 16u | (16u << 8) | (1u << 26) | (1u << 27));
+		settle();
+		printf("mpss: ipa: v5.5 hardware initialized: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x\n",
+		    rd(ipa_regs.base + IPA_V55_QSB_MAX_WRITES), rd(ipa_regs.base + IPA_V55_QSB_MAX_READS),
+		    rd(ipa_regs.base + IPA_V55_COMP_CFG), rd(ipa_regs.base + IPA_V55_IDLE_INDICATION_CFG),
+		    rd(ipa_regs.base + IPA_V55_ROUTE));
+		return;
+	}
 	/* QSB: 12 outstanding writes, 13 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_11]) */
 	value = rd(ipa_regs.base + IPA_QSB_MAX_WRITES);
 	wr(ipa_regs.base + IPA_QSB_MAX_WRITES, (value & ~0xfu) | 12);
@@ -2175,9 +2420,8 @@ ipa_space_on(void)
 	}
 	soc[(ipa_imem >> 21) & 0x1ff] = ipa_imem | IPA_BLOCK_DEVICE;
 	root[ipa_space_ddr >> 30] = kvtophys((vm_offset_t)ddr) | IPA_TABLE;
-	/* the rest of DDR (the phone has 6 or 8 GB from 0x80000000), as 1 GB blocks of the root: the data path's rings and
-	 * buffers (hakios_ipa.c) are wherever the kernel's memory is */
-	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 8; g++) {
+	/* the rest of DDR (up to 16 GB from 0x80000000 for 6/8/12/16 GB phones), as 1 GB blocks of the root */
+	for (unsigned g = (ipa_space_ddr >> 30) + 1; g < (ipa_space_ddr >> 30) + 16; g++) {
 		root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
 	}
 	root[ipa_imem >> 30] = kvtophys((vm_offset_t)soc) | IPA_TABLE;
@@ -2257,17 +2501,26 @@ ipa_space_off(void)
 static bool
 ipa_firmware_load(void)
 {
-	const uint8_t *header, *segment_file[8] = { NULL };
-	uint64_t header_size = 0, segment_size[8] = { 0 }, answer = ~0ull;
-	struct elf_segment segments[8];
+	const uint8_t *header = NULL, *segment_file[16] = { NULL };
+	uint64_t header_size = 0, header_ours = 0, segment_size[16] = { 0 }, segment_ours[16] = { 0 }, answer = ~0ull;
+	struct elf_segment segments[16];
 	volatile uint8_t *memory;
-	vm_offset_t page = 0;
+	struct pas_meta_hold ipa_meta = { 0 };
+	vm_size_t meta_alloc;
 	uint32_t count, loaded = 0, highest = 0, size;
+	uint32_t iram_lo = ipa_hw_v55 ? 0x03e00000u : 0x01e00000u;
+	uint32_t iram_hi = ipa_hw_v55 ? 0x04000000u : 0x01f00000u;
 	int32_t result;
-	bool ok = false, taken = false;         /* taken: TrustZone has taken the header, and is to be told to forget the image */
+	bool ok = false, taken = false, unified = false;
+	char fw[80], path[112];
+	const char *seg_prefix = "image/";
 
 	PE_parse_boot_argn("modem_ipa_fw_at", &ipa_fw_memory, sizeof(ipa_fw_memory));
-	ipa_fw_size = ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u;
+	if (!ipa_hw_v55) {
+		ipa_fw_size = ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u;
+	} else if (ipa_fw_size == 0) {
+		ipa_fw_size = 0xa000u;
+	}
 	announce("turn the IPA's clock on (RPMh), load the IPA's firmware (image 15) into its memory and have TrustZone start it, as "
 	    "Android does before the modem");
 	printf("mpss: %u: the IPA's image goes at %#x (%#x bytes allowed)\n", step, ipa_fw_memory, ipa_fw_size);
@@ -2278,36 +2531,56 @@ ipa_firmware_load(void)
 	if (!option("modem_ipa_smmu_off")) {
 		ipa_space_on();
 	}
-	{
-		/* the IPA's firmware file is SoC-specific (dt: qcom,firmware-name of qcom,ipa_fws; "yupik_ipa_fws"
-		 * on the first phone, something else on another SoC); soc_ipa_fw= overrides the name */
-		char fw[80], path[96];
-
-		strlcpy(fw, "yupik_ipa_fws", sizeof(fw));
-		PE_parse_boot_argn("soc_ipa_fw", fw, sizeof(fw));
-		snprintf(path, sizeof(path), "image/%s.mdt", fw);
-		header = root_file(path, &header_size);
+	strlcpy(fw, ipa_fw_default_name, sizeof(fw));
+	PE_parse_boot_arg_str("soc_ipa_fw", fw, sizeof(fw));
+	/* Try split MDT (image/<fw>.mdt, then <fw>.mdt) or unified single-file ELF (<fw> / image/<fw> / fw_ipa_gsi_5.5_p.elf) */
+	if (strnstr(fw, ".elf", sizeof(fw)) != NULL || strnstr(fw, ".mbn", sizeof(fw)) != NULL) {
+		snprintf(path, sizeof(path), "image/%s", fw);
+		header = image_file(path, &header_size, &header_ours);
 		if (header == NULL) {
-			printf("mpss: %u: no fw/%s: the IPA's firmware is not loaded\n", step, path);
-			goto out;
+			header = image_file(fw, &header_size, &header_ours);
+		}
+		unified = header != NULL;
+	} else {
+		snprintf(path, sizeof(path), "image/%s.mdt", fw);
+		header = image_file(path, &header_size, &header_ours);
+		if (header == NULL) {
+			snprintf(path, sizeof(path), "%s.mdt", fw);
+			header = image_file(path, &header_size, &header_ours);
+			seg_prefix = "";
+		}
+		if (header == NULL && ipa_hw_v55) {
+			header = image_file("image/fw_ipa_gsi_5.5_p.elf", &header_size, &header_ours);
+			if (header == NULL) {
+				header = image_file("fw_ipa_gsi_5.5_p.elf", &header_size, &header_ours);
+			}
+			unified = header != NULL;
 		}
 	}
-	count = header_size >= 52 ? header[44] | header[45] << 8 : 0;
-	if (count == 0 || memcmp(header, "\177ELF\1", 5) != 0 || count > 8 || 52 + 32 * count > header_size) {
-		printf("mpss: %u: yupik_ipa_fws.mdt is not such a header (%u segments)\n", step, count);
+	if (header == NULL) {
+		printf("mpss: %u: no IPA firmware for \"%s\": the IPA's firmware is not loaded\n", step, fw);
 		goto out;
 	}
-	/* (the image is relocatable, bit 27 of the flags: its addresses count from the lowest, which goes at the region's start) */
-	for (uint32_t i = 0; i < count; i++) {
-		memcpy(&segments[i], header + 52 + 32 * i, sizeof(segments[i]));
+	count = mdt_segment_count(header, header_size, 16, unified ? (256u * 1024u) : MDT_HEADER_MAX);
+	if (count == 0) {
+		printf("mpss: %u: %s is not a valid 32-bit ELF/MDT (%llu bytes)\n", step, fw, header_size);
+		goto out;
 	}
+	if (unified && !mdt_is_unified_elf(header, count, header_size, NULL)) {
+		printf("mpss: %u: %s is not a valid unified IPA ELF (%llu bytes)\n", step, fw, header_size);
+		goto out;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segments[i]);
+	}
+	/* (the image is relocatable, bit 27 of the flags: its addresses count from the lowest, which goes at the region's start) */
 	{
 		uint32_t lowest = ~0u;
 		bool relocatable = false;
 
 		for (uint32_t i = 0; i < count; i++) {
-			if (segments[i].type == 1 && !MDT_HASH(segments[i].flags) && segments[i].memory_size != 0) {
-				relocatable |= (segments[i].flags & (1u << 27)) != 0;
+			if (mdt_loaded(&segments[i])) {
+				relocatable |= MDT_RELOCATABLE(segments[i].flags);
 				lowest = segments[i].paddr < lowest ? segments[i].paddr : lowest;
 			}
 		}
@@ -2318,22 +2591,30 @@ ipa_firmware_load(void)
 		}
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		char name[48];
+		char name[112];
 
-		if (segments[i].type != 1 || MDT_HASH(segments[i].flags) || segments[i].memory_size == 0) {
+		if (!mdt_loaded(&segments[i])) {
 			continue;
 		}
-		if (segments[i].paddr < ipa_fw_memory || (uint64_t)segments[i].paddr + segments[i].memory_size > ipa_fw_memory + ipa_fw_size) {
+		if (segments[i].paddr < ipa_fw_memory || segments[i].file_size > segments[i].memory_size ||
+		    (uint64_t)segments[i].paddr + segments[i].memory_size > (uint64_t)ipa_fw_memory + ipa_fw_size) {
 			printf("mpss: %u: the IPA's segment %u (%#x, %#x bytes) is not within its memory\n", step, i, segments[i].paddr,
 			    segments[i].memory_size);
 			goto out;
 		}
 		if (segments[i].file_size != 0) {
-			snprintf(name, sizeof(name), "image/yupik_ipa_fws.b%02u", i);
-			segment_file[i] = root_file(name, &segment_size[i]);
-			if (segment_file[i] == NULL || segment_size[i] != segments[i].file_size) {
-				printf("mpss: %u: fw/%s: %s\n", step, name, segment_file[i] == NULL ? "not there" : "not the size the header says");
-				goto out;
+			if (unified) {
+				segment_file[i] = header + segments[i].offset;
+				segment_size[i] = segments[i].file_size;
+				segment_ours[i] = 0;
+			} else {
+				snprintf(name, sizeof(name), "%s%s.b%02u", seg_prefix, fw, i);
+				segment_file[i] = image_file(name, &segment_size[i], &segment_ours[i]);
+				if (segment_file[i] == NULL || segment_size[i] != segments[i].file_size) {
+					printf("mpss: %u: fw/%s: %s\n", step, name, segment_file[i] == NULL ? "not there" :
+					    "not the size the header says");
+					goto out;
+				}
 			}
 		}
 		if (segments[i].paddr + segments[i].memory_size > highest) {
@@ -2341,15 +2622,54 @@ ipa_firmware_load(void)
 		}
 		loaded++;
 	}
-	size = ((highest + 0xfff) & ~0xfffu) - ipa_fw_memory;
-	printf("mpss: %u: the IPA's image: %u segments to load, %#x bytes from %#x\n", step, loaded, size, ipa_fw_memory);
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (loaded == 0) {
 		goto out;
 	}
-	memcpy((void *)page, header, header_size < PAGE_SIZE ? header_size : PAGE_SIZE);
-	hakios_cache_flush(page, page + PAGE_SIZE);
+	size = ((highest + 0xfff) & ~0xfffu) - ipa_fw_memory;
+	printf("mpss: %u: the IPA's image (%s, %s): %u segments to load, %#x bytes from %#x\n", step, fw,
+	    unified ? "unified ELF" : "split MDT", loaded, size, ipa_fw_memory);
+	meta_alloc = round_page((vm_size_t)(unified ? MDT_HEADER_MAX : (header_size > MDT_HEADER_MAX ? MDT_HEADER_MAX : header_size)));
+	if (!pas_meta_alloc(&ipa_meta, MPSS_LOWDMA_IPA_META_OFF, meta_alloc)) {
+		goto out;
+	}
+	if (unified) {
+		uint64_t meta_size = 0;
+
+		if (ipa_meta.from_lowdma) {
+			uint8_t *tmp = kalloc_data(ipa_meta.size, Z_WAITOK | Z_ZERO);
+
+			if (tmp == NULL) {
+				goto out;
+			}
+			if (!mdt_extract_metadata(header, count, header_size, tmp, ipa_meta.size, &meta_size)) {
+				kfree_data(tmp, ipa_meta.size);
+				printf("mpss: %u: failed to extract PAS metadata from unified IPA ELF\n", step);
+				goto out;
+			}
+			mmio_copy(ipa_meta.va, tmp, (vm_size_t)meta_size);
+			kfree_data(tmp, ipa_meta.size);
+		} else if (!mdt_extract_metadata(header, count, header_size, (uint8_t *)ipa_meta.va, ipa_meta.size, &meta_size)) {
+			printf("mpss: %u: failed to extract PAS metadata from unified IPA ELF\n", step);
+			goto out;
+		}
+	} else {
+		uint32_t hashes = 0;
+
+		if (header_size > ipa_meta.size || !mdt_header_split(header, count, header_size, &hashes)) {
+			printf("mpss: %u: %s.mdt header invalid for PAS (%llu bytes, hashes %u)\n", step, fw, header_size, hashes);
+			goto out;
+		}
+		if (ipa_meta.from_lowdma) {
+			mmio_copy(ipa_meta.va, header, (vm_size_t)header_size);
+		} else {
+			memcpy((void *)ipa_meta.va, header, header_size);
+		}
+	}
+	if (!ipa_meta.from_lowdma) {
+		hakios_cache_flush(ipa_meta.va, ipa_meta.va + ipa_meta.size);
+	}
 	settle();
-	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, kvtophys(page), 0, 0, &answer);
+	result = scm("to take the IPA's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_ipa, ipa_meta.pa, 0, 0, &answer);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE IPA'S HEADER (%d, %#llx)\n", step, result, answer);
 		goto out;
@@ -2367,7 +2687,7 @@ ipa_firmware_load(void)
 	for (uint32_t i = 0; i < count; i++) {
 		uint32_t at = segments[i].paddr - ipa_fw_memory;
 
-		if (segments[i].type != 1 || MDT_HASH(segments[i].flags) || segments[i].memory_size == 0) {
+		if (!mdt_loaded(&segments[i])) {
 			continue;
 		}
 		for (uint32_t b = 0; b < segments[i].memory_size; b++) {
@@ -2381,16 +2701,10 @@ ipa_firmware_load(void)
 		printf("mpss: %u: TRUSTZONE DOES NOT START THE IPA'S FIRMWARE (%d, %#llx)\n", step, result, answer);
 		goto out;
 	}
-	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image 15, %u segments)\n", step, loaded);
-	/*
-	 * Whether TrustZone has copied the segments where the image says they run (their virtual addresses:
-	 * GSI's instruction memory at 0x1e1f000 and the microcontroller's at 0x1e81000, both in the IPA's
-	 * register space) is checked by reading them back: the GSI's status bit alone does not prove its
-	 * firmware runs (24 October: the modem's IPA_CTL task never answers, as if GSI answered nothing).
-	 */
+	tell("mpss: %u: THE IPA'S FIRMWARE IS LOADED AND STARTED (image %u, %u segments)\n", step, pas_ipa, loaded);
 	for (uint32_t i = 0; i < count; i++) {
-		if (segments[i].type == 1 && !MDT_HASH(segments[i].flags) && segment_file[i] != NULL && segments[i].file_size >= 16 &&
-		    segments[i].vaddr >= 0x01e00000u && segments[i].vaddr < 0x01f00000u) {
+		if (mdt_loaded(&segments[i]) && segment_file[i] != NULL && segments[i].file_size >= 16 &&
+		    segments[i].vaddr >= iram_lo && segments[i].vaddr < iram_hi) {
 			struct block iram = { "ipa iram", segments[i].vaddr & ~0xfffu, 0x8000 };
 			uint32_t n = segments[i].file_size < 256 ? segments[i].file_size : 256, same = 0, first[4];
 
@@ -2410,18 +2724,13 @@ ipa_firmware_load(void)
 			give_back(&iram);
 		}
 	}
-	{
-		struct block gsi = { "gsi", 0x01e04000, 0xc000 };       /* GSI_CFG at 0, MCS_CFG at 0xb000 (the panic of cycle 26: 0x1000 mapped) */
+	if (!ipa_hw_v55) {
+		struct block gsi = { "gsi", 0x01e04000, 0xc000 };
 
 		need_for_now(&gsi);
 		tell("mpss: %u: GSI_CFG %#x (bit 0 GSI enable, 1 MCS enable, 2 double MCS clock, 3 uC is MCS, 4 power collapse, 5 bypass matrix off, "
 		    "[11:8] sleep clock divider), MCS_CFG %#x (bit 0: the sequencer runs)\n", step, rd(gsi.base + 0), rd(gsi.base + 0xb000));
 		if (option("modem_ipa_gsi_enable")) {
-			/*
-			 * What Android's gsi_enable_fw() writes when the firmware was put into the instruction memory by hand
-			 * rather than by TrustZone (GSI 2.5 and later): the sequencer on, then GSI on with the doubled
-			 * sequencer clock and the sleep clock divided by 2. TrustZone's start is supposed to do the same.
-			 */
 			wr(gsi.base + 0xb000, 1);
 			wr(gsi.base + 0, 1u | 1u << 2 | 2u << 8);
 			settle();
@@ -2438,7 +2747,6 @@ ipa_firmware_load(void)
 	if (!option("modem_ipa_raw")) {
 		ipa_memory_init();
 		ipa_hardware_init();
-		/* this processor's own channels and endpoints, and the IPA's tables, before the modem (hakios_ipa.c); then en1 on them */
 		if (hakios_ipa_data_setup()) {
 			hakios_cell_attach();
 		}
@@ -2446,30 +2754,23 @@ ipa_firmware_load(void)
 	ok = true;
 out:
 	if (!ok) {
-		/*
-		 * Nothing of a load that failed is left on: TrustZone told to forget an image it has taken, the IPA's
-		 * streams and our context of the SMMU put back, the clock's vote taken back (as ipa_firmware_stop() does
-		 * for one that runs: ipa_loaded stays false, and nobody else would)
-		 */
 		if (taken) {
 			(void)scm("to forget the IPA's image", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_ipa, 0, 0, 0, &answer);
 		}
 		ipa_space_off();
 		ipa_clock(false);
 	}
-	if (page != 0) {
-		kmem_free(kernel_map, page, PAGE_SIZE);
-	}
-	if (header != NULL) {
+	pas_meta_release(&ipa_meta);
+	if (header != NULL && header_ours != 0) {
 		uint8_t *gone = __DECONST(uint8_t *, header);
 
-		kfree_data(gone, header_size);
+		kfree_data(gone, header_ours);
 	}
-	for (uint32_t i = 0; i < 8; i++) {
-		if (segment_file[i] != NULL) {
+	for (uint32_t i = 0; i < 16; i++) {
+		if (segment_file[i] != NULL && segment_ours[i] != 0) {
 			uint8_t *gone = __DECONST(uint8_t *, segment_file[i]);
 
-			kfree_data(gone, segment_size[i]);
+			kfree_data(gone, segment_ours[i]);
 		}
 	}
 	return ok;
@@ -2546,7 +2847,14 @@ step_start(void)
 	} else if (!rmtfs_buffer_make() || !rmtfs_share(true)) {
 		printf("mpss: %u: THE MODEM GETS NO BUFFER FOR ITS FILES: it is started all the same, and will offer little\n", step);
 	}
+	if (ipa_hw_v55) {
+		if (!mpss_dsm_assign(true)) {
+			printf("mpss: %u: DSM memory assignment did not complete: continuing modem start\n", step);
+		}
+	}
 	if (!rails(384)) {
+		(void)mpss_dsm_assign(false);
+		pas_meta_release_all();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -2554,19 +2862,65 @@ step_start(void)
 	if (!mailbox_send("{class: image, res: load_state, name: modem, val: on}")) {
 		rails(0);
 		rails_asked = false;
+		(void)mpss_dsm_assign(false);
+		pas_meta_release_all();
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
+	if (pas_mpss_dtb != 0) {
+		uint32_t main_setup_size = ipa_hw_v55 ? image.size : MPSS_MEMORY_SIZE;
+
+		result = scm("to authenticate the modem's DTB image", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0,
+		    &answer);
+		pas_meta_release(&pas_meta_dtb);
+		if (result != 0 || answer != 0) {
+			printf("mpss: %u: TRUSTZONE DOES NOT AUTHENTICATE THE MODEM DTB (PAS %#x): returns %d, answer %#llx\n", step,
+			    pas_mpss_dtb, result, answer);
+			image_written = false;
+			image_forget();
+			pas_meta_release_all();
+			mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+			rails(0);
+			rails_asked = false;
+			(void)mpss_dsm_assign(false);
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		}
+		if (!pas_init_and_setup("modem", pas_mpss, &image, mpss_memory, main_setup_size,
+		    MPSS_LOWDMA_MAIN_META_OFF, &pas_meta_main) ||
+		    !write_mdt_image("modem", &image, mpss_memory)) {
+			uint64_t dtb_answer = ~0ull;
+
+			image_written = false;
+			image_forget();
+			pas_meta_release_all();
+			(void)scm("to roll back the modem DTB", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dtb_answer);
+			mailbox_send("{class: image, res: load_state, name: modem, val: off}");
+			rails(0);
+			rails_asked = false;
+			(void)mpss_dsm_assign(false);
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		}
+		image_forget();
+	}
 	result = scm("to authenticate the modem's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_mpss, 0, 0, 0,
 	    &answer);
+	pas_meta_release(&pas_meta_main);
 	doorbell.since = started = now_us();
 	image_written = false;
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT START THE MODEM: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
+		if (pas_mpss_dtb != 0) {
+			uint64_t dtb_answer = ~0ull;
+
+			(void)scm("to roll back the modem DTB", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_mpss_dtb, 0, 0, 0, &dtb_answer);
+		}
 		mailbox_send("{class: image, res: load_state, name: modem, val: off}");
 		rails(0);
 		rails_asked = false;
+		(void)mpss_dsm_assign(false);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -3784,7 +4138,9 @@ link_stop(void)
 #define RMTFS_VERSION           1
 #define RMTFS_INSTANCE          0
 #define RMTFS_SECTOR            512
-#define RMTFS_BUFFER_SIZE       0x280000u       /* dt: reg of qcom,rmtfs_sharedmem@0 */
+#define RMTFS_BUFFER_SIZE_DEFAULT 0x280000u     /* SM7325: 2.5 MB; SM8850: 4 MB (0x400000) */
+static uint32_t rmtfs_buffer_size = RMTFS_BUFFER_SIZE_DEFAULT;
+#define RMTFS_BUFFER_SIZE       rmtfs_buffer_size
 #define RMTFS_OPEN              1
 #define RMTFS_CLOSE             2
 #define RMTFS_RW_IOVEC          3
@@ -3795,12 +4151,12 @@ link_stop(void)
 #define QMI_RESULT_FAILURE      1
 #define QMI_ERR_INTERNAL        1
 #define QMI_ERR_MALFORMED       2
-#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
 #define SCM_ASSIGN_ARGUMENTS    0x1117          /* seven: a buffer, a value, a buffer, a value, a buffer, two values */
 #define VMID_HLOS               3
 #define VMID_MSS_MSA            15
 #define VMID_NAV                0x2b            /* the modem's navigation side; dt: qcom,vm-nav-path of qcom,rmtfs_sharedmem@0 */
 #define VM_PERM_RW              6
+static bool rmtfs_no_nav_default;               /* SM8850 shares with HLOS + MSS_MSA only */
 
 static struct {
 	const char *path, *partition;
@@ -3861,7 +4217,8 @@ rmtfs_load(void)
  * no-map: nothing of ours uses it, and the CDSP is never started here), through an uncached
  * window, as the modem reads it.
  */
-#define RMTFS_BUFFER_PA_DEFAULT 0x9c700000ull   /* dt: a window into reserved-memory cdsp@... (the CDSP is not started here) */
+#define RMTFS_BUFFER_PA_DEFAULT 0x9c700000ull   /* SM7325: cdsp@9c700000; SM8850: rmtfs@9b500000 */
+static uint64_t rmtfs_buffer_pa_default = RMTFS_BUFFER_PA_DEFAULT;
 
 static bool
 rmtfs_buffer_make(void)
@@ -3869,8 +4226,13 @@ rmtfs_buffer_make(void)
 	if (rmtfs_window != NULL) {
 		return true;
 	}
-	rmtfs_buffer_pa = RMTFS_BUFFER_PA_DEFAULT;
-	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));      /* (another region, to try) */
+	rmtfs_buffer_pa = rmtfs_buffer_pa_default;
+	PE_parse_boot_argn("modem_buffer", &rmtfs_buffer_pa, sizeof(rmtfs_buffer_pa));
+	PE_parse_boot_argn("modem_buffer_size", &rmtfs_buffer_size, sizeof(rmtfs_buffer_size));
+	if (rmtfs_buffer_size == 0 || rmtfs_buffer_size > 0x01000000u || (rmtfs_buffer_size & 0xfffu) != 0) {
+		printf("mpss: %u: invalid rmtfs buffer size %#x\n", step, rmtfs_buffer_size);
+		return false;
+	}
 	rmtfs_window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)rmtfs_buffer_pa, RMTFS_BUFFER_SIZE, VM_WIMG_WCOMB);
 	if (rmtfs_window == NULL) {
 		printf("mpss: %u: the modem's buffer at %#llx cannot be mapped\n", step, rmtfs_buffer_pa);
@@ -3881,8 +4243,8 @@ rmtfs_buffer_make(void)
 		*(volatile uint64_t *)(rmtfs_window + i) = 0;
 	}
 	settle();
-	printf("mpss: %u: the modem's buffer: %u bytes at %#llx (the compute DSP's memory, unused here)\n", step, RMTFS_BUFFER_SIZE,
-	    rmtfs_buffer_pa);
+	printf("mpss: %u: the modem's read-only-backed rmtfs RAM buffer: %u bytes at %#llx (writes stay in RAM only, ZERO UFS writes)\n",
+	    step, RMTFS_BUFFER_SIZE, rmtfs_buffer_pa);
 	return true;
 }
 
@@ -3905,8 +4267,8 @@ rmtfs_share(bool in)
 		} destinations[3];
 		uint8_t pad2[40];
 		uint64_t more[7];                       /* +240: the arguments beyond the registers */
-	} *page;
-	vm_offset_t memory = 0;
+	} desc;
+	struct pas_meta_hold buf = { 0 };
 	uint64_t answer = ~0ull, pa;
 	unsigned sources, destinations;
 	int32_t result;
@@ -3914,43 +4276,48 @@ rmtfs_share(bool in)
 	if (rmtfs_buffer == 0 || rmtfs_shared == in) {
 		return rmtfs_buffer != 0;
 	}
-	if (kmem_alloc(kernel_map, &memory, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (!pas_meta_alloc(&buf, MPSS_LOWDMA_ASSIGN_OFF, PAGE_SIZE)) {
 		return false;
 	}
-	page = (void *)memory;
-	page->address = rmtfs_buffer_pa;
-	page->size = RMTFS_BUFFER_SIZE;
+	bzero(&desc, sizeof(desc));
+	desc.address = rmtfs_buffer_pa;
+	desc.size = RMTFS_BUFFER_SIZE;
 	if (in) {
-		page->sources[0] = VMID_HLOS;
+		desc.sources[0] = VMID_HLOS;
 		sources = 1;
-		page->destinations[0].vmid = VMID_HLOS;
-		page->destinations[0].permission = VM_PERM_RW;
-		page->destinations[1].vmid = VMID_MSS_MSA;
-		page->destinations[1].permission = VM_PERM_RW;
-		page->destinations[2].vmid = VMID_NAV;
-		page->destinations[2].permission = VM_PERM_RW;
-		destinations = option("modem_no_nav") ? 2 : 3;
+		desc.destinations[0].vmid = VMID_HLOS;
+		desc.destinations[0].permission = VM_PERM_RW;
+		desc.destinations[1].vmid = VMID_MSS_MSA;
+		desc.destinations[1].permission = VM_PERM_RW;
+		desc.destinations[2].vmid = VMID_NAV;
+		desc.destinations[2].permission = VM_PERM_RW;
+		destinations = (rmtfs_no_nav_default || option("modem_no_nav")) ? 2 : 3;
 	} else {
-		page->sources[0] = VMID_HLOS;
-		page->sources[1] = VMID_MSS_MSA;
-		page->sources[2] = VMID_NAV;
-		sources = option("modem_no_nav") ? 2 : 3;
-		page->destinations[0].vmid = VMID_HLOS;
-		page->destinations[0].permission = VM_PERM_RW;
+		desc.sources[0] = VMID_HLOS;
+		desc.sources[1] = VMID_MSS_MSA;
+		desc.sources[2] = VMID_NAV;
+		sources = (rmtfs_no_nav_default || option("modem_no_nav")) ? 2 : 3;
+		desc.destinations[0].vmid = VMID_HLOS;
+		desc.destinations[0].permission = VM_PERM_RW;
 		destinations = 1;
 	}
-	pa = kvtophys(memory);
-	page->more[0] = sources * 4;                                    /* argument 3: the size of the sources */
-	page->more[1] = pa + 128;                                       /* 4: the destinations */
-	page->more[2] = destinations * sizeof(page->destinations[0]);   /* 5: their size */
-	page->more[3] = 0;                                              /* 6: spare */
-	hakios_cache_flush(memory, memory + PAGE_SIZE);
+	pa = buf.pa;
+	desc.more[0] = sources * 4;                                     /* argument 3: the size of the sources */
+	desc.more[1] = pa + 128;                                        /* 4: the destinations */
+	desc.more[2] = destinations * sizeof(desc.destinations[0]);     /* 5: their size */
+	desc.more[3] = 0;                                               /* 6: spare */
+	if (buf.from_lowdma) {
+		mmio_copy(buf.va, &desc, sizeof(desc));
+	} else {
+		memcpy((void *)buf.va, &desc, sizeof(desc));
+		hakios_cache_flush(buf.va, buf.va + PAGE_SIZE);
+	}
 	settle();
 	announce(in ? "ask TrustZone to let the modem into our buffer for its files (the memory assigned to HLOS and MSS, both "
 	    "read and write)" : "ask TrustZone to take the buffer back from the modem (assigned to HLOS alone)");
 	result = scm(in ? "to share the buffer with the modem" : "to take the buffer back", SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16,
 	    pa + 64, pa + 240, &answer);
-	kmem_free(kernel_map, memory, PAGE_SIZE);
+	pas_meta_release(&buf);
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT %s: the call returns %d, its answer is %#llx\n", step, in ? "SHARE THE BUFFER" :
 		    "TAKE THE BUFFER BACK", result, answer);
@@ -3966,6 +4333,108 @@ rmtfs_share(bool in)
 		tell("mpss: %u: the shared buffer takes our write: it reads %#x\n", step, *(volatile uint32_t *)(rmtfs_window + 0x200));
 	}
 	return true;
+}
+
+/*
+ * SM8850 (canoe_mpss_resource: region_assign_idx=3, count=2, shared=0, vmid=VMID_MSS_MSA=15):
+ * dsm_partition_1@84a00000 (0x5500000 B) and dsm_partition_2@89f00000 (0xa80000 B) are assigned
+ * exclusively from VMID_HLOS (3) to VMID_MSS_MSA (15) with VM_PERM_RW (6) before auth_and_reset,
+ * and returned to VMID_HLOS (3) on shutdown (adsp_unassign_memory_region in qcom_q6v5_pas.ko).
+ */
+static uint32_t dsm_assigned_mask;
+
+static bool
+mpss_assign_exclusive(uint64_t addr, uint64_t size, uint32_t from_vmid, uint32_t to_vmid)
+{
+	struct {
+		uint64_t address, size;
+		uint64_t pad0[6];
+		uint32_t sources[2];
+		uint32_t pad1[14];
+		struct {
+			uint32_t vmid, permission;
+			uint64_t context;
+			uint32_t context_size, unused;
+		} destinations[2];
+		uint8_t pad2[64];
+		uint64_t more[7];
+	} desc;
+	struct pas_meta_hold buf = { 0 };
+	uint64_t answer = ~0ull, pa;
+	int32_t result;
+
+	if (!pas_meta_alloc(&buf, MPSS_LOWDMA_ASSIGN_OFF, PAGE_SIZE)) {
+		return false;
+	}
+	bzero(&desc, sizeof(desc));
+	desc.address = addr;
+	desc.size = size;
+	desc.sources[0] = from_vmid;
+	desc.destinations[0].vmid = to_vmid;
+	desc.destinations[0].permission = VM_PERM_RW;
+	pa = buf.pa;
+	desc.more[0] = 4;                                       /* 1 source VMID (4 bytes) */
+	desc.more[1] = pa + 128;                                /* destinations */
+	desc.more[2] = sizeof(desc.destinations[0]);            /* 1 destination */
+	desc.more[3] = 0;                                       /* spare */
+	if (buf.from_lowdma) {
+		mmio_copy(buf.va, &desc, sizeof(desc));
+	} else {
+		memcpy((void *)buf.va, &desc, sizeof(desc));
+		hakios_cache_flush(buf.va, buf.va + PAGE_SIZE);
+	}
+	settle();
+	result = scm(to_vmid == VMID_MSS_MSA ? "to assign DSM memory to the modem" : "to return DSM memory to HLOS",
+	    SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, pa, 16, pa + 64, pa + 240, &answer);
+	pas_meta_release(&buf);
+	if (result != 0 || answer != 0) {
+		printf("mpss: %u: SCM_MP_ASSIGN(%#llx, %#llx, %u->%u) failed: %d, answer %#llx\n", step, addr, size, from_vmid,
+		    to_vmid, result, answer);
+		return false;
+	}
+	return true;
+}
+
+static bool
+mpss_dsm_assign(bool to_modem)
+{
+	static const struct { uint64_t addr, size; const char *name; } regions[2] = {
+		{ 0x84a00000ull, 0x05500000ull, "dsm_partition_1" },
+		{ 0x89f00000ull, 0x00a80000ull, "dsm_partition_2" },
+	};
+	bool all_ok = true;
+
+	if (!ipa_hw_v55) {
+		return true;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t bit = 1u << i;
+
+		if (to_modem) {
+			if (dsm_assigned_mask & bit) {
+				continue;
+			}
+			if (mpss_assign_exclusive(regions[i].addr, regions[i].size, VMID_HLOS, VMID_MSS_MSA)) {
+				dsm_assigned_mask |= bit;
+				printf("mpss: %u: %s (%#llx, %#llx B) assigned to VMID_MSS_MSA\n", step, regions[i].name,
+				    regions[i].addr, regions[i].size);
+			} else {
+				all_ok = false;
+			}
+		} else {
+			if (!(dsm_assigned_mask & bit)) {
+				continue;
+			}
+			if (mpss_assign_exclusive(regions[i].addr, regions[i].size, VMID_MSS_MSA, VMID_HLOS)) {
+				dsm_assigned_mask &= ~bit;
+				printf("mpss: %u: %s (%#llx, %#llx B) returned to VMID_HLOS\n", step, regions[i].name,
+				    regions[i].addr, regions[i].size);
+			} else {
+				all_ok = false;
+			}
+		}
+	}
+	return all_ok;
 }
 
 /* A TLV of a QMI message: its value and length, or NULL. */
@@ -4026,8 +4495,8 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		if (file == 4 || rmtfs_files[file].data == NULL) {
 			char path[65];
 
-			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path), value != NULL ? value : "",
-			    value != NULL ? size : 0));
+			printf("mpss: rmtfs: the modem opens \"%s\": NOT HERE\n", printable(path, sizeof(path),
+			    value != NULL ? (const void *)value : (const void *)"", value != NULL ? size : 0));
 			result = QMI_RESULT_FAILURE;
 			error = QMI_ERR_INTERNAL;
 			rmtfs_refused++;
@@ -4116,9 +4585,11 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 		for (unsigned e = 0; e < count && result == 0; e++) {
 			uint64_t sector = le32(entries + 1 + 12 * e), physical = le32(entries + 5 + 12 * e), sectors = le32(entries + 9 + 12 * e);
 			uint64_t bytes = sectors * RMTFS_SECTOR;
+			uint64_t buf_off = physical >= rmtfs_buffer_pa ? physical - rmtfs_buffer_pa : UINT64_MAX;
+			uint64_t file_off = sector * RMTFS_SECTOR;
 
-			if (physical < rmtfs_buffer_pa || physical - rmtfs_buffer_pa + bytes > RMTFS_BUFFER_SIZE ||
-			    sector * RMTFS_SECTOR + bytes > rmtfs_files[file].size) {
+			if (physical < rmtfs_buffer_pa || buf_off > RMTFS_BUFFER_SIZE || bytes > RMTFS_BUFFER_SIZE - buf_off ||
+			    sector > rmtfs_files[file].size / RMTFS_SECTOR || bytes > rmtfs_files[file].size - file_off) {
 				printf("mpss: rmtfs: %s %llu sectors from %llu of %s at %#llx: OUTSIDE THE FILE OR THE BUFFER\n", write ? "write" :
 				    "read", sectors, sector, rmtfs_files[file].partition, physical);
 				result = QMI_RESULT_FAILURE;
@@ -4127,13 +4598,14 @@ rmtfs_receive(__unused void *context, uint32_t node, uint32_t port, const void *
 				break;
 			}
 			if (write) {
+				/* Strictly RAM-only: update in-memory copy of the partition; NEVER write to UFS storage. */
 				for (uint64_t i = 0; i < bytes; i++) {
-					rmtfs_files[file].data[sector * RMTFS_SECTOR + i] = rmtfs_window[physical - rmtfs_buffer_pa + i];
+					rmtfs_files[file].data[file_off + i] = rmtfs_window[buf_off + i];
 				}
 				rmtfs_sectors_written += sectors;
 			} else {
 				for (uint64_t i = 0; i < bytes; i++) {
-					rmtfs_window[physical - rmtfs_buffer_pa + i] = rmtfs_files[file].data[sector * RMTFS_SECTOR + i];
+					rmtfs_window[buf_off + i] = rmtfs_files[file].data[file_off + i];
 				}
 				rmtfs_sectors_read += sectors;
 			}
@@ -4993,8 +5465,8 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 		    found, found == 1 ? "" : "s");
 	} else if (message == SERVREG_PFR) {
 		value = qmi_tlv(m, length, 1, &size);
-		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted), value ? value : "",
-		    value ? size : 0));
+		printf("mpss: servreg: the modem reports a failure of \"%s\"\n", printable(wanted, sizeof(wanted),
+		    value != NULL ? (const void *)value : (const void *)"", value != NULL ? size : 0));
 	} else {
 		printf("mpss: servreg: a request this does not know (%#x)\n", message);
 		answer[10] = QMI_RESULT_FAILURE;
@@ -5199,14 +5671,13 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 	}
 }
 
-/* The IPA's local memory as IPA v4.11 lays it out (Linux: ipa_data-v4.11.c), told to the modem. */
+/* The IPA's local memory as IPA v4.11 or IPA v5.5 lays it out, told to the modem. */
 static void
 ipa_init_driver(void)
 {
-	uint8_t packet[200];
+	uint8_t packet[220];
 	unsigned at = 7;
-	uint32_t routes = 8;                    /* the route tables' entries the modem may use: indices 0..7 of 15 (Android's driver:
-	                                         * v4_modem_rt_index_hi 7; its log "num_indices 7"); modem_ipa_routes=N */
+	uint32_t routes = ipa_hw_v55 ? 11u : 8u;
 	const uint32_t o = ipa_mem_offset;
 
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
@@ -5217,21 +5688,25 @@ ipa_init_driver(void)
 	packet[2] = (uint8_t)(ipa_transaction >> 8);
 	packet[3] = IPA_QMI_INIT_DRIVER;
 	packet[4] = 0;
-	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android (Android's log: "platform_type 3"; 1 is a data card) */
-	at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
-	at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);          /* IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);          /* IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                       /* IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                       /* IPv6 filters */
-	at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);               /* the modem's own region (Android: modem_ofst 0x27d8, 0x800) */
-	at += qmi_put_u32(packet + at, 0x17, 16);                               /* our endpoint for its control messages (AP_MODEM_RX) */
+	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android */
+	if (ipa_hw_v55) {
+		at += qmi_put_pair(packet + at, 0x11, o + 0x1708, o + 0x1708 + 0x0240 - 1); /* modem headers */
+		at += qmi_put_pair(packet + at, 0x12, o + 0x1528, routes - 1);              /* IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x13, o + 0x1668, routes - 1);              /* IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x14, o + 0x1308);                           /* IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x15, o + 0x1408);                           /* IPv6 filters */
+		at += qmi_put_pair(packet + at, 0x16, o + 0x3898, 0x0d48);                  /* modem region */
+		at += qmi_put_u32(packet + at, 0x17, 23);                                   /* AP_MODEM_RX (v5.5 = 23) */
+	} else {
+		at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
+		at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);              /* IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);              /* IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                           /* IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                           /* IPv6 filters */
+		at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);                   /* the modem's own region */
+		at += qmi_put_u32(packet + at, 0x17, 16);                                   /* AP_MODEM_RX (v4.11 = 16) */
+	}
 	{
-		/*
-		 * TLV 0x18 is "is_ssr_bootup" to Android's driver (skip_uc_load to Linux's): whether the modem is
-		 * being restarted with the IPA's microcontroller already loaded. Android leaves it out on the first
-		 * boot (its log: "is_ssr_bootup 0", not sent), and the modem then loads the microcontroller itself
-		 * (its "booted" events follow the answer). Sent as 1 with modem_ipa_skip_uc=1 only.
-		 */
 		uint32_t skip = 0;
 
 		PE_parse_boot_argn("modem_ipa_skip_uc", &skip, sizeof(skip));
@@ -5242,15 +5717,27 @@ ipa_init_driver(void)
 			packet[at++] = 1;
 		}
 	}
-	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts (Android: 0xad0, 0xac0) */
-	at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);          /* hashed IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);          /* hashed IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                       /* hashed IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                       /* hashed IPv6 filters */
-	at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                       /* the modem's quota statistics (Android: stats_quota_q6 0x1d00, 0x30) */
-	at += qmi_put_u32(packet + at, 0x20, 0x30);
-	at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                       /* drop statistics (Android: stats_drop 0x27b0, 0x20) */
-	at += qmi_put_u32(packet + at, 0x22, 0x20);
+	if (ipa_hw_v55) {
+		at += qmi_put_pair(packet + at, 0x19, o + 0x1b40, o + 0x1b40 + 0x0b20 - 1); /* modem proc contexts */
+		at += qmi_put_pair(packet + at, 0x1b, o + 0x1488, routes - 1);              /* hashed IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x1c, o + 0x15c8, routes - 1);              /* hashed IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x1d, o + 0x1288);                           /* hashed IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x1e, o + 0x1388);                           /* hashed IPv6 filters */
+		at += qmi_put_u32(packet + at, 0x1f, o + 0x2868);                           /* modem quota stats */
+		at += qmi_put_u32(packet + at, 0x20, 0x60);
+		at += qmi_put_u32(packet + at, 0x21, o + 0x3870);                           /* drop stats */
+		at += qmi_put_u32(packet + at, 0x22, 0x20);
+	} else {
+		at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts */
+		at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);              /* hashed IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);              /* hashed IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                           /* hashed IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                           /* hashed IPv6 filters */
+		at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                           /* the modem's quota statistics */
+		at += qmi_put_u32(packet + at, 0x20, 0x30);
+		at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                           /* drop statistics */
+		at += qmi_put_u32(packet + at, 0x22, 0x20);
+	}
 	packet[5] = (uint8_t)(at - 7);
 	packet[6] = (uint8_t)((at - 7) >> 8);
 	printf("mpss: ipa: about to ask the modem's IPA driver (node %u port %u) to initialize with the IPA's memory layout (%u bytes, "
@@ -6695,7 +7182,44 @@ soc_override(void)
 		{ "soc_aoss", &aoss }, { "soc_ipcc", &ipcc }, { "soc_rsc", &rsc }, { "soc_smem_lock", &smem_lock },
 		{ "soc_ipa_regs", &ipa_regs }, { "soc_ipa_sram", &ipa_sram }, { "soc_gsi_ee0", &gsi_ee0 }, { "soc_apps_smmu", &apps_smmu },
 	};
+	char soc[32] = "";
+	uint32_t ipa_ver = 0;
 	unsigned said = 0;
+
+	(void)PE_parse_boot_arg_str("modem_soc", soc, sizeof(soc));
+	(void)PE_parse_boot_argn("soc_ipa_ver", &ipa_ver, sizeof(ipa_ver));
+	if (strcmp(soc, "sm8850") == 0 || ipa_ver == 55 ||
+	    (hakios_board_has(HAKIOS_HAS_MODEM_SM8850) && !hakios_board_has(HAKIOS_HAS_MODEM_SM7325))) {
+		/* Xiaomi 17 (pudding / SM8850) verified device-tree addresses and dual-image PAS profile */
+		smem_phys = 0x81d00000u;
+		ipcc.phys = 0x01106000u;
+		aoss.phys = 0x0c300000u;
+		smem_lock.phys = 0x01f43000u;
+		cmd_db_phys = 0x81c60000u;
+		rsc.phys = 0x18920000u;
+		mpss_memory = 0x8aa00000u;
+		mpss_memory_size = 0x0eb00000u;         /* 235 MB */
+		mpss_dtb_memory = 0x99500000u;
+		mpss_dtb_size = 0x00080000u;            /* 512 KB */
+		pas_mpss = SCM_PAS_ID_MPSS;             /* 4 */
+		pas_mpss_dtb = SCM_PAS_ID_MPSS_DTB;     /* 0x26 */
+		ipa_fw_memory = 0x99590000u;            /* ipa_gsi@99590000 (ipa_fw@99580000 available via modem_ipa_fw_at=) */
+		ipa_fw_size = 0x0000a000u;
+		strlcpy(ipa_fw_default_name, "ipa_fws", sizeof(ipa_fw_default_name));
+		ipa_regs.phys = 0x03f40000u;            /* ipa-base 0x03e00000 + cfg-offset 0x140000 */
+		ipa_regs.size = 0x4000u;
+		ipa_sram.phys = 0x03f50000u;
+		ipa_sram.size = 0x8000u;
+		gsi_ee0.phys = 0x03e29000u;             /* gsi-base 0x03e04000 + 0x25000 */
+		ipa_stream = 0x4a0u;
+		ipa_stream_uc = 0x4a2u;
+		ipa_imem = 0x14600000u;
+		ipa_smem_item_size = 0x19000u;
+		ipa_hw_v55 = true;
+		rmtfs_buffer_pa_default = 0x9b500000ull;
+		rmtfs_buffer_size = 0x400000u;          /* 4 MB */
+		rmtfs_no_nav_default = true;
+	}
 
 	for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
 		uint32_t phys = 0;
@@ -6708,14 +7232,20 @@ soc_override(void)
 	PE_parse_boot_argn("soc_smem", &smem_phys, sizeof(smem_phys));
 	PE_parse_boot_argn("soc_cmd_db", &cmd_db_phys, sizeof(cmd_db_phys));
 	PE_parse_boot_argn("soc_mpss_mem", &mpss_memory, sizeof(mpss_memory));
+	PE_parse_boot_argn("soc_mpss_size", &mpss_memory_size, sizeof(mpss_memory_size));
+	PE_parse_boot_argn("soc_mpss_dtb_mem", &mpss_dtb_memory, sizeof(mpss_dtb_memory));
+	PE_parse_boot_argn("soc_mpss_dtb_size", &mpss_dtb_size, sizeof(mpss_dtb_size));
 	PE_parse_boot_argn("soc_imem", &ipa_imem, sizeof(ipa_imem));
 	PE_parse_boot_argn("soc_ipa_stream", &ipa_stream, sizeof(ipa_stream));
 	PE_parse_boot_argn("soc_ipa_stream_uc", &ipa_stream_uc, sizeof(ipa_stream_uc));
 	PE_parse_boot_argn("soc_pas_mpss", &pas_mpss, sizeof(pas_mpss));
+	PE_parse_boot_argn("soc_pas_mpss_dtb", &pas_mpss_dtb, sizeof(pas_mpss_dtb));
 	PE_parse_boot_argn("soc_pas_ipa", &pas_ipa, sizeof(pas_ipa));
-	if (said != 0 || smem_phys != SMEM_PHYS_DEFAULT || mpss_memory != MPSS_MEMORY_DEFAULT) {
-		printf("mpss: SoC addresses from boot-args: %u register blocks; shared memory %#x, command DB %#x, the modem's "
-		    "memory %#x, the SoC's internal memory %#x\n", said, smem_phys, cmd_db_phys, mpss_memory, ipa_imem);
+	if (said != 0 || ipa_hw_v55 || smem_phys != SMEM_PHYS_DEFAULT || mpss_memory != MPSS_MEMORY_DEFAULT) {
+		printf("mpss: SoC profile (%s): %u block overrides; smem %#x, cmd_db %#x, mpss %#x (%#x B), dtb %#x (%#x B, PAS %#x), "
+		    "ipa_regs %#x, gsi_ee0 %#x, imem %#x\n", ipa_hw_v55 ? "sm8850/IPA-v5.5" : "sm7325/IPA-v4.11", said, smem_phys,
+		    cmd_db_phys, mpss_memory, mpss_memory_size, mpss_dtb_memory, mpss_dtb_size, pas_mpss_dtb, ipa_regs.phys,
+		    gsi_ee0.phys, ipa_imem);
 	}
 }
 
@@ -6723,15 +7253,19 @@ soc_override(void)
 void
 hakios_mpss_init(void)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, soc_mem = 0;
+	char soc[32] = "";
 	thread_t thread;
 
 	PE_parse_boot_argn("modem_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_MODEM_SM7325)) {
-		printf("mpss: modem=1 and modem_step=N are for a phone whose board.dts lists \"modem-sm7325\", and this is not one\n");
+	(void)PE_parse_boot_arg_str("modem_soc", soc, sizeof(soc));
+	(void)PE_parse_boot_argn("soc_mpss_mem", &soc_mem, sizeof(soc_mem));
+	if (!hakios_board_has(HAKIOS_HAS_MODEM_SM7325) && !hakios_board_has(HAKIOS_HAS_MODEM_SM8850) &&
+	    strcmp(soc, "sm8850") != 0 && soc_mem == 0) {
+		printf("mpss: modem=1 and modem_step=N require board feature \"modem-sm7325\"/\"modem-sm8850\" or boot-arg modem_soc=sm8850\n");
 		return;
 	}
 	soc_override();

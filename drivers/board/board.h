@@ -70,6 +70,16 @@ enum {
 	HAKIOS_HAS_TOUCH_SYNAPTICS_TCM = 1u << 22, /* a Synaptics TouchComm controller over GENI SPI GPI DMA, wired as
 	                                            * touch-tcm { } says (board/synaptics_tcm.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_SPEAKER_CS35L43 = 1u << 25,  /* two Cirrus Logic CS35L43 amplifiers on I2C + AudioReach SPF GPR
+	                                         * (board/speaker_cs35l43.c, board/sound_spf.c) */
+	HAKIOS_HAS_MIC_WCD939X     = 1u << 26,  /* WCD939x microphones over VA SoundWire + AudioReach SPF GPR
+	                                         * (board/mic_wcd939x.c) */
+	HAKIOS_HAS_PCIE_WIFI_WCN786X = 1u << 27, /* Qualcomm PCIe0 RC + WCN786x ("Peach") Wi-Fi + MHI/BHI
+	                                          * (board/pcie_qcom.c, board/mhi_bhi.c) */
+	HAKIOS_HAS_CAMERA_SM8850   = 1u << 28,  /* SM8850 Titan Camera (PM8010 over SPMI-1, camcc, CCI/I2C, TPG/VFE-lite)
+	                                         * (board/camera_sm8850.c) */
+	HAKIOS_HAS_MODEM_SM8850    = 1u << 29,  /* SM8850 modem (dual-image PAS 4+0x26, RO-UFS rmtfs, IPA v5.5 / GSI v5.0)
+	                                         * (board/mpss.c, board/ipa.c, board/nas.c, board/cell.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -329,6 +339,7 @@ struct hakios_board {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
+		uint8_t enable_spmi_bus;        /* SPMI bus index of enable_ppid (0 default; 1 uses spmi.cnfg1 on arbiter v8) */
 		uint16_t enable_ppid;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;

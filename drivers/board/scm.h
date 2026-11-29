@@ -8,6 +8,7 @@
 #ifndef _HAKIOS_SCM_H
 #define _HAKIOS_SCM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <kern/clock.h>
 
@@ -21,6 +22,7 @@
 #define SCM_PAS_AUTH_AND_RESET  SCM_CALL(2, 5)
 #define SCM_PAS_SHUTDOWN        SCM_CALL(2, 6)
 #define SCM_PAS_IS_SUPPORTED    SCM_CALL(2, 7)
+#define SCM_MP_ASSIGN           SCM_CALL(0xc, 0x16)
 #define SCM_ONE_VALUE           1                       /* the word describing the arguments: one, a plain number */
 #define SCM_THREE_VALUES        3
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)            /* two: a number, and the address of memory it may read and write */
@@ -31,9 +33,18 @@
 #define SCM_BUSY_TRIES          20                      /* as Linux's qcom_scm: 20 tries ... */
 #define SCM_BUSY_WAIT_MS        30                      /* ... 30 ms apart */
 
-/* One SMC, made again with the session TrustZone gave back for as long as it says it was preempted. */
+/* Standard Qualcomm PAS peripheral IDs (Linux: qcom_q6v5_pas.c / qcom_scm.h; SM8550..SM8850 dual-image DTB IDs). */
+#define SCM_PAS_ID_ADSP         1u
+#define SCM_PAS_ID_MPSS         4u
+#define SCM_PAS_ID_IPA          15u
+#define SCM_PAS_ID_ADSP_DTB     0x24u                   /* 36: adsp_dtb.mdt */
+#define SCM_PAS_ID_CDSP_DTB     0x25u                   /* 37: cdsp_dtb.mdt */
+#define SCM_PAS_ID_MPSS_DTB     0x26u                   /* 38: modem_dtb.mdt */
+
+/* One SMC with up to four register arguments (x2..x5), resumed while TrustZone says it was preempted. */
 static inline int
-hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+hakios_scm_once4(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
 {
 #if defined(__arm64__) || defined(__aarch64__)
 	uint64_t session = 0;
@@ -48,7 +59,7 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 		register uint64_t x2 __asm__("x2") = first;
 		register uint64_t x3 __asm__("x3") = second;
 		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = 0;
+		register uint64_t x5 __asm__("x5") = fourth;
 		register uint64_t x6 __asm__("x6") = session;
 		register uint64_t x7 __asm__("x7") = 0;
 
@@ -61,9 +72,36 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 		}
 	}
 #else
-	(void)function, (void)arguments, (void)first, (void)second, (void)third, (void)answer;
+	(void)function, (void)arguments, (void)first, (void)second, (void)third, (void)fourth, (void)answer;
 #endif
 	return SCM_GAVE_UP;
+}
+
+/* One SMC, made again with the session TrustZone gave back for as long as it says it was preempted. */
+static inline int
+hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+{
+	return hakios_scm_once4(function, arguments, first, second, third, 0, answer);
+}
+
+/*
+ * One call with up to four register arguments: TrustZone's status (0: done), its answer in *answer; SCM_GAVE_UP
+ * when it never answered. A call TrustZone says it is too busy for is made again, as Linux makes it,
+ * SCM_BUSY_TRIES times SCM_BUSY_WAIT_MS apart.
+ */
+static inline int
+hakios_scm_call4(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth,
+    uint64_t *answer)
+{
+	int status = SCM_BUSY;
+
+	for (int tries = 0; tries < SCM_BUSY_TRIES && status == SCM_BUSY; tries++) {
+		if (tries != 0) {
+			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
+		}
+		status = hakios_scm_once4(function, arguments, first, second, third, fourth, answer);
+	}
+	return status;
 }
 
 /*
@@ -73,13 +111,80 @@ hakios_scm_once(uint64_t function, uint64_t arguments, uint64_t first, uint64_t 
 static inline int
 hakios_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
 {
-	int status = SCM_BUSY;
+	return hakios_scm_call4(function, arguments, first, second, third, 0, answer);
+}
 
-	for (int tries = 0; tries < SCM_BUSY_TRIES && status == SCM_BUSY; tries++) {
-		if (tries != 0) {
-			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
+/* PAS helpers (SCM_64 | SCM_SIP already applied): single-image and SM8850 dual-image (DTB + primary). */
+static inline int
+hakios_scm_pas_supported(uint32_t pas_id, uint64_t *answer)
+{
+	return hakios_scm_call(SCM_64 | SCM_SIP | SCM_PAS_IS_SUPPORTED, SCM_ONE_VALUE, pas_id, 0, 0, answer);
+}
+
+static inline int
+hakios_scm_pas_init_image(uint32_t pas_id, uint64_t metadata_pa, uint64_t *answer)
+{
+	return hakios_scm_call(SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, pas_id, metadata_pa, 0, answer);
+}
+
+static inline int
+hakios_scm_pas_mem_setup(uint32_t pas_id, uint64_t mem_pa, uint64_t mem_size, uint64_t *answer)
+{
+	return hakios_scm_call(SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, pas_id, mem_pa, mem_size, answer);
+}
+
+static inline int
+hakios_scm_pas_auth_and_reset(uint32_t pas_id, uint64_t *answer)
+{
+	return hakios_scm_call(SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, pas_id, 0, 0, answer);
+}
+
+static inline int
+hakios_scm_pas_shutdown(uint32_t pas_id, uint64_t *answer)
+{
+	return hakios_scm_call(SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_id, 0, 0, answer);
+}
+
+/*
+ * Dual-image PAS authenticate-and-reset (SM8550..SM8850): when dtb_pas_id != 0, TrustZone authenticates
+ * the DTB image first and the primary image second (Linux: qcom_q6v5_pas.c q6v5_start()). If primary
+ * authentication fails after DTB succeeded, DTB is shut down before returning the primary error.
+ */
+static inline int
+hakios_scm_pas_dual_auth_and_reset(uint32_t pas_id, uint32_t dtb_pas_id, uint64_t *answer)
+{
+	uint64_t dtb_answer = ~0ull;
+	int status;
+
+	if (dtb_pas_id != 0) {
+		status = hakios_scm_pas_auth_and_reset(dtb_pas_id, &dtb_answer);
+		if (status != 0 || dtb_answer != 0) {
+			*answer = dtb_answer;
+			return status != 0 ? status : -1;
 		}
-		status = hakios_scm_once(function, arguments, first, second, third, answer);
+	}
+	status = hakios_scm_pas_auth_and_reset(pas_id, answer);
+	if ((status != 0 || *answer != 0) && dtb_pas_id != 0) {
+		uint64_t unused = 0;
+
+		(void)hakios_scm_pas_shutdown(dtb_pas_id, &unused);
+	}
+	return status;
+}
+
+/*
+ * Dual-image PAS shutdown: primary image first, then DTB image (non-fatal if DTB was not loaded).
+ * Returns the primary shutdown status/answer.
+ */
+static inline int
+hakios_scm_pas_dual_shutdown(uint32_t pas_id, uint32_t dtb_pas_id, uint64_t *answer)
+{
+	int status = hakios_scm_pas_shutdown(pas_id, answer);
+
+	if (dtb_pas_id != 0) {
+		uint64_t dtb_answer = 0;
+
+		(void)hakios_scm_pas_shutdown(dtb_pas_id, &dtb_answer);
 	}
 	return status;
 }

@@ -517,10 +517,27 @@ control_register(void)
 
 /* ---- /dev/btwake, /dev/btreset, /dev/btpoweroff: opened and written to by bluetoothd; nothing behind them --------- */
 
-static int node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
+static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
+
+static int
+node_open(dev_t d, __unused int f, __unused int t, struct proc *p)
+{
+	static unsigned opened;
+
+	if (opened < 20) {
+		char name[32] = "";
+
+		if (p != NULL) {
+			proc_name(proc_pid(p), name, sizeof(name));
+		}
+		opened++;
+		say("bt: /dev/%s opened by %s (pid %d)\n", minor(d) < 3 ? node_names[minor(d)] : "?", name,
+		    p != NULL ? proc_pid(p) : -1);
+	}
+	return 0;
+}
 static int node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
 static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return 0; }
-static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
 
 /* what bluetoothd writes is taken, and nothing done with it -- but said, the first times: what it asks of these nodes is
  * for a phone's log to show (a reset, the power, the wake line), before anything is put behind them */
@@ -647,9 +664,19 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
 				answered_here++;
+				if (answered_here <= 48) {
+					say("bt: host->local [%u] op=%#06x sub=%#04x (%d B) -> answered (%d B)\n",
+					    answered_here, bt_opcode(to_controller, (unsigned)n),
+					    n > 4 ? to_controller[4] : 0, n, length);
+				}
 				deliver(answer, (unsigned)length);
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
+				if (sent <= 16) {
+					say("bt: host->ctrl  [%u] (%d B): %02x %02x %02x %02x\n",
+					    sent, n, to_controller[0], n > 1 ? to_controller[1] : 0,
+					    n > 2 ? to_controller[2] : 0, n > 3 ? to_controller[3] : 0);
+				}
 			} else {
 				lck_mtx_lock(&bt_host_lock);
 				tx_dropped += (unsigned)n;
@@ -661,6 +688,14 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * command to stop it would wait behind them */
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
+			if (received <= 16 || (length >= 7 && from_controller[0] == BT_H4_EVENT &&
+			    from_controller[1] == 0x0e && from_controller[6] != 0)) {
+				say("bt: ctrl->host  [%u] (%d B): %02x %02x %02x %02x %02x %02x %02x\n",
+				    received, length, from_controller[0], length > 1 ? from_controller[1] : 0,
+				    length > 2 ? from_controller[2] : 0, length > 3 ? from_controller[3] : 0,
+				    length > 4 ? from_controller[4] : 0, length > 5 ? from_controller[5] : 0,
+				    length > 6 ? from_controller[6] : 0);
+			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
 			}
