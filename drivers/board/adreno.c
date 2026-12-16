@@ -3150,13 +3150,18 @@ extern void hakios_gen8_address_free(uint64_t address, uint64_t size);
 extern void hakios_gen8_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most,
     uint64_t *lost, uint32_t *refused);
 extern bool hakios_gen8_map(uint64_t address, uint64_t phys, bool read_only);
+extern bool hakios_gen8_map_range(uint64_t address, uint64_t phys, uint64_t bytes, bool read_only);
 extern void hakios_gen8_mapped(void);
 extern bool hakios_gen8_unmap(uint64_t address, uint64_t size);
+extern void hakios_gen8_unmap_defer(uint64_t address, uint64_t size);
+extern bool hakios_gen8_unmap_flush(void);
 extern void hakios_gen8_to_memory(void *start, uint64_t size);
 extern uint32_t hakios_gen8_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 extern bool hakios_gen8_done(uint32_t fence);
+extern bool hakios_gen8_wait(uint32_t fence, uint64_t timeout_ms);
 extern uint32_t hakios_gen8_last(void);
 extern void hakios_gen8_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+extern void hakios_gen8_stats(uint32_t *mhz, uint64_t *irqs, uint32_t *busy_pct);
 extern void hakios_gen8_report(const char *why);
 extern bool hakios_gen8_recover(void);
 extern void hakios_gen8_gpu_stop(void);
@@ -3629,6 +3634,23 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
+bool
+hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t bytes, bool read_only)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_map_range(address, phys, bytes, read_only);
+	}
+#endif
+	uint64_t flags = PTE_CORE | (read_only ? PTE_READ_ONLY : 0);
+	for (uint64_t offset = 0; offset < bytes; offset += 4096) {
+		if (!space_map(&core_space, address + offset, phys + offset, flags)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void
 hakios_gpu_mapped(void)
 {
@@ -3639,6 +3661,46 @@ hakios_gpu_mapped(void)
 	}
 #endif
 	space_commit(&core_space);
+}
+
+void
+hakios_gpu_unmap_defer(uint64_t address, uint64_t size)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_unmap_defer(address, size);
+		return;
+	}
+#endif
+	for (uint64_t offset = 0; offset < size; offset += 4096) {
+		space_map(&core_space, address + offset, 0, 0);
+	}
+}
+
+bool
+hakios_gpu_unmap_flush(void)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_unmap_flush();
+	}
+#endif
+	uint32_t context = smmu_context(&core_space);
+
+	space_commit(&core_space);
+	if (!gpu_kept) {
+		return true;
+	}
+	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
+	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+		spin_us(10);
+	}
+	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
+		printf("adreno: gpu: the SMMU's batched TLB sync did not complete\n");
+		return false;
+	}
+	return true;
 }
 
 bool
@@ -3698,6 +3760,60 @@ hakios_gpu_done(uint32_t fence)
 
 	to_memory((vm_offset_t)word, 4);
 	return (int32_t)(*word - fence) >= 0;
+}
+
+bool
+hakios_gpu_wait(uint32_t fence, uint64_t timeout_ms)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		return hakios_gen8_wait(fence, timeout_ms);
+	}
+	if (fence == 0 || hakios_gpu_done(fence)) {
+		return true;
+	}
+	if (timeout_ms == 0) {
+		return false;
+	}
+	uint64_t began = mach_absolute_time(), patience = 0;
+	nanoseconds_to_absolutetime(timeout_ms * NSEC_PER_MSEC, &patience);
+	unsigned poll_us = 50;
+	for (;;) {
+		if (hakios_gpu_done(fence)) {
+			return true;
+		}
+		if (mach_absolute_time() - began >= patience) {
+			return false;
+		}
+		delay_for_interval(poll_us, NSEC_PER_USEC);
+		if (poll_us < 200) {
+			poll_us = MIN(200u, poll_us * 2u);
+		}
+	}
+#else
+	(void)timeout_ms;
+	return hakios_gpu_done(fence);
+#endif
+}
+
+void
+hakios_gpu_stats(uint32_t *mhz, uint64_t *irqs, uint32_t *busy_pct)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	if (GEN8_ACTIVE()) {
+		hakios_gen8_stats(mhz, irqs, busy_pct);
+		return;
+	}
+#endif
+	if (mhz != NULL) {
+		*mhz = hakios_adreno_core_mhz();
+	}
+	if (irqs != NULL) {
+		*irqs = 0;
+	}
+	if (busy_pct != NULL) {
+		*busy_pct = 0;
+	}
 }
 
 uint32_t
@@ -4399,6 +4515,76 @@ blocks_of_board(void)
 	return true;
 }
 
+/*
+ * Opt-in read-only probe of SM8850 MDSS DPU 13.0 (boot-arg dpu_probe=1): identifies which SSPP
+ * and CTL pipes are actively scanning out the UEFI splash framebuffer (0xFC800000) and whether
+ * SRC0_ADDR holds a physical address or an MDSS SMMU IOVA. Makes zero writes to MDSS registers.
+ */
+static void
+hakios_dpu_probe(void)
+{
+#if defined(KERNEL) && !defined(FAKEKERNEL_H)
+	uint32_t probe = 0;
+
+	if (!PE_parse_boot_argn("dpu_probe", &probe, sizeof(probe)) || probe == 0) {
+		return;
+	}
+	if (!hakios_display_scan_start()) {
+		printf("dpu-probe: display clocks/GDSC not ready, skipping MDSS read\n");
+		return;
+	}
+	const uint64_t mdss_pa = 0x09800000ull;
+	vm_offset_t ver_va = ml_io_map(mdss_pa, 0x2000);
+	if (ver_va == 0) {
+		printf("dpu-probe: failed to map MDSS base\n");
+		return;
+	}
+	uint32_t mdss_ver = rd(ver_va + 0x0000);
+	uint32_t mdp_ver = rd(ver_va + 0x1000);
+	printf("dpu-probe: MDSS_HW_VER=%#x MDP_HW_VER=%#x intf1_timing=%#x frame=%u line=%u\n",
+	    mdss_ver, mdp_ver,
+	    disp_intf.base ? rd(disp_intf.base + INTF_TIMING_ENGINE_EN) : 0,
+	    disp_intf.base ? rd(disp_intf.base + INTF_FRAME_COUNT) : 0,
+	    disp_intf.base ? rd(disp_intf.base + INTF_LINE_COUNT) : 0);
+
+	vm_offset_t ctl_va = ml_io_map(mdss_pa + 0x20000ull, 0x7000);
+	if (ctl_va != 0) {
+		for (unsigned i = 0; i < 7; i++) {
+			vm_offset_t b = ctl_va + i * 0x1000u;
+			uint32_t l0 = rd(b + 0x00), l1 = rd(b + 0x04), top = rd(b + 0x14);
+			uint32_t flush = rd(b + 0x18), intf = rd(b + 0xf4), fetch = rd(b + 0xfc);
+			if (top || intf || fetch || l0 || l1) {
+				printf("dpu-probe: CTL+%#x: top=%#x flush=%#x intf_act=%#x fetch_act=%#x l0=%#x l1=%#x\n",
+				    0x20000u + i * 0x1000u, top, flush, intf, fetch, l0, l1);
+			}
+		}
+	}
+
+	static const uint32_t sspp_offs[10] = {
+		0x2c000, 0x35000, 0x3e000, 0x47000, 0x98000,
+		0xa1000, 0xaa000, 0xb3000, 0xbc000, 0xc5000
+	};
+	for (unsigned i = 0; i < 10; i++) {
+		vm_offset_t s_va = ml_io_map(mdss_pa + sspp_offs[i], 0x2000);
+		if (s_va == 0) {
+			continue;
+		}
+		for (unsigned sub = 0; sub < 2; sub++) {
+			vm_offset_t b = s_va + sub * 0x1000u;
+			uint32_t src_sz = rd(b + 0x00), out_sz = rd(b + 0x0c);
+			uint32_t addr0 = rd(b + 0x14), stride0 = rd(b + 0x24);
+			uint32_t fmt = rd(b + 0x30), op = rd(b + 0x38);
+			if (src_sz != 0 || addr0 != 0) {
+				printf("dpu-probe: SSPP[%u]+%#x (off %#x): src=%ux%u out=%ux%u addr0=%#x stride=%#x fmt=%#x op=%#x\n",
+				    i, sub * 0x1000u, sspp_offs[i] + sub * 0x1000u,
+				    src_sz & 0xffffu, src_sz >> 16, out_sz & 0xffffu, out_sz >> 16,
+				    addr0, stride0, fmt, op);
+			}
+		}
+	}
+#endif
+}
+
 void
 hakios_adreno_init(void)
 {
@@ -4410,6 +4596,8 @@ hakios_adreno_init(void)
 	};
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
+
+	hakios_dpu_probe();
 
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
 		return;                 /* no Adreno on this board: nothing to say */
