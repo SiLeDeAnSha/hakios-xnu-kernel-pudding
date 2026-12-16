@@ -31,6 +31,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -51,6 +52,7 @@
 #include "time.h"
 
 extern lck_mtx_t hakios_smmu_lock;
+extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 
 static LCK_GRP_DECLARE(spf_sound_lck_grp, "hakios-sound-spf");
 static LCK_MTX_DECLARE(spf_sound_lock, &spf_sound_lck_grp);
@@ -938,12 +940,14 @@ spf_pb_data_rx(const struct hakios_gpr_hdr *hdr, const void *payload, uint32_t p
 		}
 		OSIncrementAtomic((volatile SInt32 *)&spf_written_done);
 		OSBitOrAtomic(1u << (token & 31u), &spf_returned_mask);
+		thread_wakeup((event_t)&spf_returned_mask);
 		return true;
 	}
 	if (hdr->opcode == GPR_BASIC_RSP_RESULT) {
 		OSIncrementAtomic((volatile SInt32 *)&spf_write_errors);
 		OSIncrementAtomic((volatile SInt32 *)&spf_written_done);
 		OSBitOrAtomic(1u << (token & 31u), &spf_returned_mask);
+		thread_wakeup((event_t)&spf_returned_mask);
 		return true;
 	}
 	return false;
@@ -1384,6 +1388,7 @@ spf_feeder_thread(__unused void *param, __unused wait_result_t result)
 {
 	uint32_t unsent = 0;
 
+	thread_set_thread_name(current_thread(), "hakios-sound-spf-feeder");
 	spf_returned_mask = 0;
 	for (unsigned p = 0; p < SPF_PERIODS; p++) {
 		spf_fill_darwin_period(p);
@@ -1398,17 +1403,29 @@ spf_feeder_thread(__unused void *param, __unused wait_result_t result)
 			OSBitAndAtomic(~back, &spf_returned_mask);
 		}
 		due = (back | unsent) & ((1u << SPF_PERIODS) - 1u);
-		for (unsigned p = 0; p < SPF_PERIODS; p++) {
-			if (due & (1u << p)) {
-				spf_fill_darwin_period(p);
-				if (spf_write_period(p)) {
-					unsent &= ~(1u << p);
-				} else {
-					unsent |= (1u << p);
+		if (due != 0) {
+			for (unsigned p = 0; p < SPF_PERIODS; p++) {
+				if (due & (1u << p)) {
+					spf_fill_darwin_period(p);
+					if (spf_write_period(p)) {
+						unsent &= ~(1u << p);
+					} else {
+						unsent |= (1u << p);
+					}
 				}
 			}
+			if (unsent == 0 && spf_returned_mask != 0) {
+				continue;
+			}
 		}
-		sleep_ms(2);
+		uint64_t deadline;
+		clock_interval_to_deadline(2, NSEC_PER_MSEC, &deadline);
+		assert_wait_deadline((event_t)&spf_returned_mask, THREAD_UNINT, deadline);
+		if (spf_returned_mask != 0 || spf_stopping) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	spf_feeder_runs = false;
 	thread_terminate(current_thread());
@@ -1429,13 +1446,9 @@ spf_watch_loop(void)
 
 	spf_guard_set_level(sound_below);
 	while (!spf_stopping) {
-		uint64_t sounded = spf_last_sound_us, now = now_us();
+		uint64_t now = now_us();
 		uint32_t extra_now = 0, gen_now = 0;
 		bool muted_now = false;
-
-		if (sounded > now) {
-			sounded = now;
-		}
 		if (hakios_audio_volume(&extra_now, &muted_now, &gen_now) && gen_now != vol_gen) {
 			vol_gen = gen_now;
 			extra_below = extra_now;
@@ -1455,7 +1468,7 @@ spf_watch_loop(void)
 				spf_guard_set_level(sound_below + extra_below);
 			}
 		}
-		if (!amps_on && !given_up && !muted && sounded != 0 && now - sounded < 100000ull) {
+		if (!amps_on && !given_up && !muted) {
 			if (!hakios_speaker_cs35l43_start() ||
 			    !hakios_speaker_cs35l43_volume(sound_below + extra_below, 1)) {
 				say("sound-spf: CS35L43 start failed; switching to silence\n");
@@ -1469,10 +1482,6 @@ spf_watch_loop(void)
 				    sound_below + extra_below, (sound_below + extra_below) / 8u,
 				    ((sound_below + extra_below) % 8u) * 125u);
 			}
-		} else if (amps_on && now - sounded > SPF_QUIET_OFF_US) {
-			hakios_speaker_cs35l43_standby();
-			amps_on = false;
-			say("sound-spf: CS35L43 amps STANDBY (quiet > 3 s)\n");
 		} else if (amps_on && now - last_health >= 200000ull) {
 			last_health = now;
 			if (!hakios_speaker_cs35l43_healthy()) {
@@ -1482,7 +1491,7 @@ spf_watch_loop(void)
 				given_up = true;
 			}
 		}
-		sleep_ms(5);
+		sleep_ms(20);
 	}
 	hakios_guard_attenuation(HAKIOS_GUARD_SILENT);
 	spf_watcher_runs = false;
@@ -1496,6 +1505,7 @@ static void
 spf_take_down(void)
 {
 	spf_stopping = true;
+	thread_wakeup((event_t)&spf_returned_mask);
 	if (sound_level >= 4) {
 		hakios_audio_set_sink("nothing", NULL);
 	}
@@ -1574,7 +1584,7 @@ spf_sound_thread(__unused void *param, __unused wait_result_t result)
 			spf_cut_off = true;
 		}
 		spf_feeder_runs = true;
-		if (kernel_thread_start(spf_feeder_thread, NULL, &feeder) != KERN_SUCCESS) {
+		if (kernel_thread_start_priority(spf_feeder_thread, NULL, 95 /* MAXPRI_KERNEL */, &feeder) != KERN_SUCCESS) {
 			spf_feeder_runs = false;
 			goto out;
 		}

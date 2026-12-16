@@ -89,11 +89,11 @@ static const struct {
 static vm_offset_t sm8850_tsens_va[4];
 
 #define SCMI_GOV_MS             16u     /* 16 ms load sampling window */
-#define SCMI_T_STEP_START       600     /* 60.0 C: smoothly step down max level */
-#define SCMI_T_STEP_CLEAR       550     /* 55.0 C: recover max level */
-#define SCMI_T_HEAVY            680     /* 68.0 C: cool clamp (1.56 GHz / 1.38 GHz) */
-#define SCMI_T_EMERG            780     /* 78.0 C: strong clamp + shed hot non-0 cores */
-#define SCMI_T_EMERG_CLEAR      700     /* 70.0 C: restore shed cores */
+#define SCMI_T_STEP_START       720     /* 72.0 C: smoothly step down max level (1 step/sec) */
+#define SCMI_T_STEP_CLEAR       660     /* 66.0 C: recover max level */
+#define SCMI_T_HEAVY            800     /* 80.0 C: heavy cool clamp (1.56 GHz / 1.38 GHz) */
+#define SCMI_T_EMERG            880     /* 88.0 C: strong clamp + shed hot non-0 cores */
+#define SCMI_T_EMERG_CLEAR      780     /* 78.0 C: restore shed cores */
 
 /* ---- SM8850 PSCI Core Retention (CPU_SUSPEND 0x4, modeled on pandora_cpu_idle.c) ------------ */
 
@@ -278,7 +278,7 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
 	const uint32_t *dom_khz[2] = { sm8850_khz0, sm8850_khz1 };
 	uint32_t dom_n[2] = { 28, 27 };
 	uint32_t dom_active_floor[2] = { 5, 3 }; /* 998 MHz / 1.13 GHz active floor, drops to 0 when quiet */
-	uint32_t dom_default_cap[2] = { 20, 14 }; /* 2.75 GHz / 2.67 GHz cool ceiling (override via scmi_cap0=/scmi_cap1=) */
+	uint32_t dom_default_cap[2] = { 23, 18 }; /* 3.11 GHz / 3.19 GHz cool ceiling (override via scmi_cap0=/scmi_cap1=) */
 	uint32_t dom_top[2], dom_lvl[2], dom_tcap[2] = { UINT32_MAX, UINT32_MAX };
 	uint32_t dom_quiet[2] = { 0, 0 }, dom_down[2] = { 0, 0 }, dom_want_down[2] = { 0, 0 };
 	uint32_t dom_changes[2] = { 0, 0 };
@@ -338,8 +338,8 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
 		}
 		cpu_wins++;
 
-		/* Every ~96 ms: read SM8850 TSENS v2 junction temps and update thermal level caps. */
-		if ((round % 6u) == 0) {
+		/* Every ~1000 ms (62 * 16 ms): read SM8850 TSENS v2 junction temps and update thermal level caps. */
+		if ((round % 62u) == 0) {
 			int32_t hot[2] = { INT32_MIN, INT32_MIN };
 			uint32_t next_shed = shed_mask;
 
@@ -372,8 +372,9 @@ scmi_gov_thread(__unused void *param, __unused wait_result_t wr)
 					uint32_t from = MIN(cap, dom_lvl[d]);
 					cap = from > 0 ? MIN(from - 1u, cool_lvl) : 0u;
 				} else if (hot[d] >= SCMI_T_STEP_START) {
+					uint32_t gentle_floor = d == 0 ? 12u : 8u; /* ~1.80 GHz / ~1.84 GHz */
 					uint32_t from = MIN(cap, dom_lvl[d]);
-					cap = from > 0 ? from - 1u : 0u;
+					cap = from > gentle_floor ? (from - 1u) : gentle_floor;
 				} else if (hot[d] < SCMI_T_STEP_CLEAR && cap != UINT32_MAX) {
 					cap = (cap + 1u >= dom_top[d]) ? UINT32_MAX : (cap + 1u);
 				}
