@@ -232,7 +232,7 @@ ends_are_cut(void)
 static void
 more_than_the_kernel_takes(void)
 {
-	range(EfiConventionalMemory, 0x100000000ULL, 0x400000000ULL);  /* 12 GB */
+	range(EfiConventionalMemory, 0x100000000ULL, 0x500000000ULL);  /* 16 GB */
 	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_size == MAX_MEM_SIZE, "%#llx + %#llx", (unsigned long long)win_base,
 	    (unsigned long long)win_size);
 	sound();

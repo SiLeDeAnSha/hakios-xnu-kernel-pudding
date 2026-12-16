@@ -72,26 +72,57 @@ choose_window(const struct payload_info *pi)
 		print("GetMemoryMap failed\n");
 		return 0;
 	}
+	static struct { uint64_t lo, hi; } raw[256], merged[256];
+	unsigned n_raw = 0, n_merged = 0;
+
 	for (uint64_t off = 0; off < map_size; off += desc_size) {
 		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
-		if (d->type != EfiConventionalMemory) {
+		if (d->type != EfiConventionalMemory || d->pages == 0) {
 			continue;
 		}
 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
-		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+		/* the payload sits in RAM that UEFI may consider free: split around it */
 		if (lo < pay_hi && hi > pay_lo) {
-			/* (the larger of what is left below it and above it; either may be nothing, and neither sum wraps) */
-			uint64_t below = pay_lo > lo ? pay_lo - lo : 0, above = hi > pay_hi ? hi - pay_hi : 0;
-
-			if (below > above) {           /* (the same: above it, as before) */
-				hi = pay_lo;
-			} else {
-				lo = pay_hi;
+			if (pay_lo > lo && n_raw < 256) {
+				raw[n_raw].lo = lo;
+				raw[n_raw].hi = pay_lo;
+				n_raw++;
 			}
+			if (hi > pay_hi && n_raw < 256) {
+				raw[n_raw].lo = pay_hi;
+				raw[n_raw].hi = hi;
+				n_raw++;
+			}
+		} else if (n_raw < 256) {
+			raw[n_raw].lo = lo;
+			raw[n_raw].hi = hi;
+			n_raw++;
 		}
-		lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
-		hi &= ~(BASE_ALIGN - 1);
-		if (hi > lo && hi - lo > best_size) {
+	}
+	/* Sort free spans by base address and coalesce touching blocks (e.g. static HighRAM + dynamic RamPartitions). */
+	for (unsigned i = 1; i < n_raw; i++) {
+		uint64_t lo = raw[i].lo, hi = raw[i].hi;
+		unsigned j = i;
+		while (j > 0 && raw[j - 1].lo > lo) {
+			raw[j] = raw[j - 1];
+			j--;
+		}
+		raw[j].lo = lo;
+		raw[j].hi = hi;
+	}
+	for (unsigned i = 0; i < n_raw; i++) {
+		if (n_merged > 0 && raw[i].lo <= merged[n_merged - 1].hi) {
+			if (raw[i].hi > merged[n_merged - 1].hi) {
+				merged[n_merged - 1].hi = raw[i].hi;
+			}
+		} else {
+			merged[n_merged++] = raw[i];
+		}
+	}
+	for (unsigned i = 0; i < n_merged; i++) {
+		uint64_t lo = (merged[i].lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+		uint64_t hi = merged[i].hi & ~(BASE_ALIGN - 1);
+		if (hi > lo && hi - lo >= best_size) {
 			best_base = lo;
 			best_size = hi - lo;
 		}
@@ -115,6 +146,47 @@ choose_window(const struct payload_info *pi)
 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
 	uint64_t claim = best_base;
 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
+	if (EFI_ERROR(s)) {
+		/* If the coalesced window crosses multiple UEFI descriptors, claim each constituent span. */
+		uint64_t win_end = best_base + best_size, claimed = 0;
+		unsigned n_spans = 0, ok_cnt = 0;
+		for (unsigned i = 0; i < n_raw; i++) {
+			uint64_t slo = raw[i].lo < best_base ? best_base : raw[i].lo;
+			uint64_t shi = raw[i].hi > win_end ? win_end : raw[i].hi;
+			if (shi > slo) {
+				n_spans++;
+			}
+		}
+		if (n_spans > 1) {
+			static struct { uint64_t base, pages; } got[64];
+			s = 0;
+			for (unsigned i = 0; i < n_raw; i++) {
+				uint64_t slo = raw[i].lo < best_base ? best_base : raw[i].lo;
+				uint64_t shi = raw[i].hi > win_end ? win_end : raw[i].hi;
+				if (shi <= slo) {
+					continue;
+				}
+				uint64_t sub = slo, pages = (shi - slo) >> 12;
+				efi_status rs = BS->allocate_pages(AllocateAddress, EfiLoaderData, pages, &sub);
+				if (EFI_ERROR(rs) || ok_cnt >= 64) {
+					s = EFI_ERROR(rs) ? rs : 1;
+					break;
+				}
+				got[ok_cnt].base = sub;
+				got[ok_cnt].pages = pages;
+				ok_cnt++;
+				claimed += shi - slo;
+			}
+			if (EFI_ERROR(s) || claimed != best_size) {
+				for (unsigned i = 0; i < ok_cnt; i++) {
+					BS->free_pages(got[i].base, got[i].pages);
+				}
+				if (!EFI_ERROR(s)) {
+					s = 1;
+				}
+			}
+		}
+	}
 	print("phys window %x size %x, claim status %x\n", best_base, best_size, s);
 	if (EFI_ERROR(s)) {
 		return 0;

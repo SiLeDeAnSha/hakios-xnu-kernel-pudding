@@ -419,7 +419,7 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 + * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
 + * several GB next to the kernel.
 + */
-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 40)
  #endif /* defined(ARM_LARGE_MEMORY) */
  
  typedef uint64_t tt_entry_t; /* translation table entry type */
